@@ -1,0 +1,197 @@
+"""
+SlimServe Engine Configuration
+================================
+All tunable parameters in one place, with GPU-optimised defaults.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field, asdict
+from typing import Optional
+
+
+@dataclass
+class EngineConfig:
+    """
+    Unified configuration for the SlimServe inference engine.
+
+    Optimised defaults target GPU inference with maximum throughput
+    and minimum VRAM consumption.
+
+    Parameters
+    ----------
+    model_path : str
+        HF model id, local directory path, or GGUF file path.
+    backend : str
+        "hf" | "gguf" | "auto". Auto-detected from model_path if "auto".
+    device : str
+        "cuda" | "cpu" | "mps". Default: "cuda".
+    n_gpu_layers : int
+        GGUF only: number of transformer layers to offload to GPU.
+        -1 = all layers (recommended for full GPU inference).
+    context_window : int
+        Maximum context length in tokens.
+    max_sessions : int
+        Maximum concurrent sessions to keep resident.
+
+    KV Compaction (Attention-Mass algorithm, context.txt §1)
+    ---------------------------------------------------------
+    kv_compaction_enabled : bool
+        Enable attention-mass based KV cache compaction.
+    kv_compaction_threshold : float
+        Fraction of KV slots that must be dead before compaction fires.
+        Lower = more aggressive. Default: 0.30 (30% dead).
+    kv_compaction_interval : int
+        Run compaction every N decode steps. Default: 8.
+    kv_recent_window : int
+        Always keep last N tokens (never compact). Default: 256.
+    kv_prefix_protect : int
+        Always keep first N tokens (system prompt). Default: 128.
+    kv_max_dead_ratio : float
+        Maximum fraction of tokens to drop in one compaction round.
+
+    Layer Skipping (Residual-Stability algorithm, context.txt §2)
+    -------------------------------------------------------------
+    layer_skip_enabled : bool
+        Enable residual-stability based predictive layer skipping.
+    layer_skip_epsilon : float
+        Residual ratio threshold below which a layer may be skipped.
+        r_l = ||F(H_in)|| / ||H_in|| < epsilon → skip candidate.
+    layer_skip_variance_nu : float
+        Maximum allowed residual variance for a skip-eligible layer.
+    layer_skip_min_stable : int
+        Minimum consecutive stable steps before skipping is allowed.
+    layer_skip_refresh_interval : int
+        Force-run a layer every N steps to refresh statistics.
+    layer_skip_max_ratio : float
+        Maximum fraction of layers that can be skipped per step.
+
+    Accelerators
+    ------------
+    flash_attention : bool
+        Use Flash Attention 2 (HF) or flash_attn (llama.cpp).
+    kv_quantization : str
+        KV cache precision: "f16" | "q8_0" | "q4_0".
+        GGUF only (llama.cpp applies this to KV cache, not weights).
+    num_threads : int
+        CPU thread count for GGUF. -1 = auto (half of CPU cores).
+    """
+
+    # ── Core ──────────────────────────────────────────────────────────
+    model_path: str = ""
+    backend: str = "auto"           # "hf" | "gguf" | "auto"
+    device: str = "cuda"
+    n_gpu_layers: int = -1          # GGUF: -1 = all layers on GPU
+
+    # ── Context ───────────────────────────────────────────────────────
+    context_window: int = 8192
+    max_sessions: int = 16
+
+    # ── KV Compaction ─────────────────────────────────────────────────
+    kv_compaction_enabled: bool = True
+    kv_compaction_threshold: float = 0.30
+    kv_compaction_interval: int = 8
+    kv_recent_window: int = 256
+    kv_prefix_protect: int = 128
+    kv_max_dead_ratio: float = 0.30
+    kv_lambda_coef: float = 0.5     # dynamic threshold: mean - lambda*std
+    kv_ema_beta: float = 0.9        # EMA decay for attention scores
+
+    # ── Layer Skipping ────────────────────────────────────────────────
+    layer_skip_enabled: bool = True
+    layer_skip_epsilon: float = 0.008       # residual ratio threshold
+    layer_skip_variance_nu: float = 0.0001  # variance threshold
+    layer_skip_min_stable: int = 3          # consecutive steps required
+    layer_skip_refresh_interval: int = 16   # force refresh every N steps
+    layer_skip_max_ratio: float = 0.20      # max fraction skipped per step
+    layer_skip_ema_gamma: float = 0.9       # EMA decay for residual stats
+
+    # ── Hardware accelerators ─────────────────────────────────────────
+    flash_attention: bool = True
+    kv_quantization: str = "q8_0"   # "f16" | "q8_0" | "q4_0"
+    num_threads: int = -1            # -1 = auto
+
+    # ── Misc ──────────────────────────────────────────────────────────
+    verbose: bool = False
+    seed: int = -1                   # -1 = random
+
+    # ------------------------------------------------------------------
+    # Convenience constructors
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "EngineConfig":
+        """Create config from a dictionary (unknown keys are ignored)."""
+        known = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in d.items() if k in known}
+        return cls(**filtered)
+
+    def to_dict(self) -> dict:
+        """Serialise config to a plain dictionary."""
+        return asdict(self)
+
+    # ------------------------------------------------------------------
+    # Preset factory methods
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def conservative(cls, model_path: str = "") -> "EngineConfig":
+        """
+        Conservative preset — minimal quality risk.
+        Lower compaction rate, shorter skip window.
+        Suitable for code generation, math, exact-match tasks.
+        """
+        return cls(
+            model_path=model_path,
+            kv_compaction_enabled=True,
+            kv_compaction_interval=16,
+            kv_recent_window=512,
+            kv_prefix_protect=256,
+            kv_max_dead_ratio=0.20,
+            kv_lambda_coef=0.7,
+            layer_skip_enabled=False,   # disabled for safety
+        )
+
+    @classmethod
+    def aggressive(cls, model_path: str = "") -> "EngineConfig":
+        """
+        Aggressive preset — maximum throughput / capacity.
+        Higher compaction rate, more layer skipping.
+        Suitable for chat, RAG, summarization.
+        """
+        return cls(
+            model_path=model_path,
+            context_window=32768,
+            max_sessions=32,
+            kv_compaction_enabled=True,
+            kv_compaction_interval=4,
+            kv_recent_window=128,
+            kv_prefix_protect=64,
+            kv_max_dead_ratio=0.40,
+            kv_lambda_coef=0.3,
+            layer_skip_enabled=True,
+            layer_skip_epsilon=0.012,
+            layer_skip_max_ratio=0.25,
+        )
+
+    @classmethod
+    def long_context(cls, model_path: str = "", context_window: int = 131072) -> "EngineConfig":
+        """
+        Long-context preset — optimised for 32k–400k token workloads.
+        KV compaction is critical here.
+        """
+        return cls(
+            model_path=model_path,
+            context_window=context_window,
+            max_sessions=8,
+            kv_compaction_enabled=True,
+            kv_compaction_interval=8,
+            kv_recent_window=512,
+            kv_prefix_protect=256,
+            kv_max_dead_ratio=0.35,
+            kv_lambda_coef=0.4,
+            layer_skip_enabled=True,
+            flash_attention=True,
+            kv_quantization="q8_0",
+        )

@@ -1,0 +1,42 @@
+Merhaba.
+context.txt ve context2.txt dosyalarını oku.
+Hedefimiz: çok optimize bir model engine geliştirmek.
+Kazanç: aynı donanımda hesaplama maliyetini düşürerek çok yüksek verim elde edip, neticede hız/
+kapasite kazancı elde edebilmek.
+Senden beklenen: bu contexti anlayıp bu hedefe ve sonuca uygun bir sistem geliştirmen. ve neticede
+bu sistemin çok daha yüksek boyutlu modelleri çalıştırabilme kapasitesine çıkması, ya da mevcut
+modelleri daha yüksek kapasite(context window/paralel agents/toplam kapasite/sistemin tükettiği
+kaynak miktarının düşürülmesi gibi)/yüksek hızda(token/s vb.) çalıştırabilmesi.
+Bunun için C++ gibi performans odaklı dillerden faydalanabilirsin.
+Hazır kütüphanelerden de faydalanabilirsin, eğer sistemin tasarım konseptine uyumluysa ve fayda
+sağlayacaksa. işleri kolaylaştıracak ve çözecekse.
+Beklenen çıktı: bir model engine. açık kaynak modelleri mevcut donanımda çok yüksek performansla
+çalıştırabilmeyi sağlayan bir engine. hazır açık kaynak modelleri normal kapasitenin üzerindeki
+modelleri çalıştırabilmeyi sağlaman beklenmektedir.
+Kullanım örneği: bir donanım düşün maksimum 4B parametreli model kaldırabiliyor. Onu da 4096 gibi
+ufacık bir contextle tek bir kullanıcıya hizmet verebiliyor. Senin geliştirdiğin engine sayesinde
+çok daha yüksek context window değerleri (belki 400 000), çok daha yüksek kapasite (10'larca
+100'lerce kullanıcı aynı anda paralel), çok daha yüksek kapasiteli modeller (belki 70B parametreli
+modeller) çalıştırabilir hale gelecek. en az 10 kat 10x en fazla 200x optimizasyon yapman
+beklenmektedir. ama sonuçta elde ettiğin her bir başarılı geliştirmeyi FREEZE edip kendi klasöründe
+tutmalısın ve optim_v001/ gibi isimlendirme kullanmalısın. bir sonraki geliştirmede v002 ...
+şeklinde devam etmelisin. ve mutlaka genel sonuç tablosuna her bir dizindeki geliştirmenin ne
+olduğu, ne sağladığı sonuçlar hakkında özet kıyas tablosuna kaydetmelisin.
+Şuna dikkat et: manuel kurulum adımları gerekmemeli. Her şey oto-kurulum ile ilerlemeli ve kullanıcı
+müdahalesi gerekmemeli/minimum olmalı.
+Başlayabilirsin. Kolay gelsin.
+
+Burada şunu belirtmekte fayda var: lmstudio gibi ollama gibi açık kaynak model indirme sağlayan
+platformlardan yahut huggingface üzerinden indirdiğimiz modelleri çalıştırabilmemize olanak
+sağlamalı. eğer bu netse hiç sorun değil.
+
+Burada şunu vurgulamakta fayda var:
+  bizim amacımız şimdi doğrudan hiperparametre optimizasyonu yapmak değil.
+  daha önce elde ettiğimiz hiperparametre optimizasyonu başarısını doğrudan kullanıp, kendi çok daha
+  hızlı model engine'imizi tasarladıktan sonra bu ayarlarla çalıştırmak.
+  yani buradaki esas kazanç noktası hedefimiz, artık kendi yazılımımızı geliştirmek.
+  Burada C++ gibi dillerin performans özelliklerinden faydalanmayı hedefliyoruz.
+  Ayrıca bir çalışma yürüttük: context.txt ve context2.txt bu model engine tasarımımız için detayları
+  içeriyor. sen orayı referans alıp model engine'i kurarken, bir yandan da optimize edilmiş
+  hiperparametre ayarlarımızı sisteme entegre edip max verimi elde edebilmen için paylaştım.
+  eğer işini kolaylaştırmayacaksa şimdilik ona odaklanma.

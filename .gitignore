@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+*.a
+*.so
+*.o
+*.pyc
+__pycache__/
+
+# Virtual environment
+venv/
+.venv/
+
+# Context / history docs (large, not engine code)
+context.txt
+context2.txt
+history.txt
+
+# Reports (generated at runtime)
+reports/
+
+# OS
+.DS_Store

@@ -1,0 +1,5 @@
+numpy>=1.26
+torch>=2.3
+transformers>=4.44
+accelerate>=0.33
+sentencepiece>=0.2

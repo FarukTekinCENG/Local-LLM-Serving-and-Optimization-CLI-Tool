@@ -1,0 +1,9 @@
+# name|backend|mode|context_length|parallel|batch_size|ubatch_size|flash_attn|cache_type_k|cache_type_v|fit_target_mib|cache_reuse|context_shift|env|notes
+hf-balanced|hf|balanced|16384|1|2048|512|on|auto|auto|384|256|on|default|HuggingFace baseline intent: long-context single-session with prompt reuse preference.
+hf-throughput|hf|throughput|16384|4|2048|512|on|auto|auto|384|256|on|default|HuggingFace intent for resident multi-session benchmarks; engine controls compaction directly.
+hf-capacity|hf|capacity|81920|1|2048|512|on|auto|auto|384|256|on|default|HuggingFace high-context target for models/configs that support long RoPE scaling.
+llama-throughput-q8|llama_cpp|throughput|16384|4|2048|512|on|q8_0|q8_0|384|256|on|MMQ|Measured 1.625x aggregate throughput profile from previous LM Studio work.
+llama-throughput-q4-p6|llama_cpp|throughput|24576|6|2048|512|on|q4_0|q4_0|384|0|on|MMQ|Best unified_v002 result: 82.196567 tok/s, 1.892397x vs original baseline.
+llama-balanced-q4-p6|llama_cpp|balanced|24576|6|2048|512|on|q4_0|q4_0|384|256|on|MMQ|V007/V009 confirmed GPU occupancy profile with prompt reuse enabled.
+llama-capacity-5x|llama_cpp|capacity|81920|1|2048|512|on|q4_0|q4_0|384|256|on|MMQ|Measured 5x context profile on 4GB GTX 1650 Ti host.
+llama-capacity-8x|llama_cpp|capacity|131072|1|2048|512|on|q4_0|q4_0|384|256|on|MMQ|Frozen capacity probe; server may clamp actual slot context depending on backend/model.

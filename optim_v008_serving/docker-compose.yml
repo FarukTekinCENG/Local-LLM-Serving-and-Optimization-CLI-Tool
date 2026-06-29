@@ -1,0 +1,22 @@
+version: '3.8'
+
+services:
+  slimserve:
+    build:
+      context: ..
+      dockerfile: ./optim_v008_serving/Dockerfile
+    ports:
+      - "8000:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+    volumes:
+      - ~/.cache/huggingface:/root/.cache/huggingface
+      - ~/.ollama/models:/root/.ollama/models
+    command: ["--model", "HuggingFaceTB/SmolLM-135M", "--context-window", "4096"]
