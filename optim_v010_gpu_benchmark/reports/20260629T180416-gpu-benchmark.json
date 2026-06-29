@@ -1,0 +1,67 @@
+{
+  "timestamp": "20260629T180416",
+  "gpu_gate": {
+    "ok": false,
+    "checks": {
+      "nvidia_smi": {
+        "cmd": [
+          "nvidia-smi",
+          "--query-gpu=name,driver_version,memory.total",
+          "--format=csv,noheader"
+        ],
+        "returncode": 9,
+        "elapsed_sec": 0.019,
+        "output": "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver. Make sure that the latest NVIDIA driver is installed and running.\n\n"
+      },
+      "llama_server_version": {
+        "cmd": [
+          "/home/terminal/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server",
+          "--version"
+        ],
+        "returncode": 0,
+        "elapsed_sec": 0.1,
+        "output": "0.00.014.293 E ggml_cuda_init: failed to initialize CUDA: no CUDA-capable device is detected\nversion: 1 (7dad2f1)\nbuilt with GNU 12.3.0 for Linux x86_64\n"
+      }
+    }
+  },
+  "native_smokes": {
+    "v003_cpp_core": {
+      "cmd": [
+        "bash",
+        "optim_v003_cpp_core/tests/smoke.sh"
+      ],
+      "returncode": 0,
+      "elapsed_sec": 0.124,
+      "output": "-- Configuring done (0.0s)\n-- Generating done (0.0s)\n-- Build files have been written to: /home/terminal/Documents/projects/git-repo/model-engine/optim_v003_cpp_core/build\n[ 33%] Built target slimserve_core\n[ 66%] Built target slimserve_core_tests\n[100%] Built target slimserve_core_cli\nslimserve_core_tests: ok\noptim_v003 smoke: ok\n"
+    },
+    "v004_hf_bridge": {
+      "cmd": [
+        "python3",
+        "optim_v004_hf_bridge/tests/smoke.py"
+      ],
+      "returncode": 0,
+      "elapsed_sec": 0.221,
+      "output": "-- Configuring done (0.0s)\n-- Generating done (0.0s)\n-- Build files have been written to: /home/terminal/Documents/projects/git-repo/model-engine/optim_v004_hf_bridge/build\n[ 33%] Built target slimserve_core\n[ 66%] Built target slimserve_bridge\n[100%] Built target slimserve_bridge_probe\nbridge_probe: ok\noptim_v004 smoke: ok\n"
+    },
+    "v005_quality_guard": {
+      "cmd": [
+        "bash",
+        "optim_v005_quality_guard/tests/smoke.sh"
+      ],
+      "returncode": 0,
+      "elapsed_sec": 0.066,
+      "output": "v005 lightweight policy smoke PASS (torch/transformers unavailable)\nv005 smoke PASS\n"
+    },
+    "v009_kv_offload": {
+      "cmd": [
+        "bash",
+        "optim_v009_kv_offload/tests/smoke.sh"
+      ],
+      "returncode": 0,
+      "elapsed_sec": 0.076,
+      "output": "=== v009 KV Offload Smoke Test ===\n=== SlimServe v009 KV Offload Smoke Test ===\n  [1] Syntax: ok\n  [2] KVBlock: ok\n  [3] Controller register: ok (blocks=8)\n  [4] Capacity estimator:\n        fp16  GPU-only : 22,009 tokens (5.4x baseline)\n        int8  GPU-only : 44,019 tokens (10.7x baseline)\n        int8 +60% CPU  : 110,047 tokens (26.9x baseline)\n  [5] Numpy round-trip: skipped (numpy not installed)\nv009 smoke PASS\n"
+    }
+  },
+  "results": [],
+  "comparison": []
+}

@@ -189,12 +189,28 @@ class GGUFAdapter(BaseAdapter):
         self._sessions: Dict[str, _GGUFSession] = {}
         self._gguf_path: str = ""
 
+    def _require_gpu_backend(self) -> None:
+        """Hard gate for GPU-only benchmarks."""
+        if not getattr(self.config, "require_gpu", True):
+            return
+        if self.config.n_gpu_layers != -1:
+            raise RuntimeError(
+                "GPU-only mode requires n_gpu_layers=-1; CPU/layer fallback is not allowed."
+            )
+        supports = getattr(llama_cpp.llama_cpp, "llama_supports_gpu_offload", None)
+        if supports is None or not bool(supports()):
+            raise RuntimeError(
+                "llama-cpp-python was built without GPU offload support. "
+                "Reinstall with CUDA enabled before running SlimServe GPU-only benchmarks."
+            )
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     def load(self) -> None:
         """Load GGUF model with all GPU optimisations enabled."""
+        self._require_gpu_backend()
         self._gguf_path = resolve_gguf_path(self.config.model_path)
         logger.info("Loading GGUF model: %s", self._gguf_path)
         t0 = time.time()
@@ -231,19 +247,11 @@ class GGUFAdapter(BaseAdapter):
 
         try:
             self._llm = llama_cpp.Llama(**llm_kwargs)
-        except TypeError:
-            # Older llama-cpp-python may not support all kwargs
-            safe_kwargs = {
-                k: v for k, v in llm_kwargs.items()
-                if k in {
-                    "model_path", "n_ctx", "n_gpu_layers",
-                    "n_batch", "n_threads", "use_mmap", "verbose"
-                }
-            }
-            logger.warning(
-                "Falling back to minimal llama-cpp-python kwargs (old version detected)"
-            )
-            self._llm = llama_cpp.Llama(**safe_kwargs)
+        except TypeError as exc:
+            raise RuntimeError(
+                "Installed llama-cpp-python does not support required GPU-only "
+                "SlimServe arguments. CPU/minimal fallback is disabled."
+            ) from exc
 
         elapsed = time.time() - t0
         logger.info("GGUF model loaded in %.1fs", elapsed)

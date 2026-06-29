@@ -19,27 +19,34 @@ else
     source venv/bin/activate
 fi
 
-# Check if CUDA is available via nvidia-smi
-if command -v nvidia-smi &> /dev/null; then
-    echo "[INFO] NVIDIA GPU detected via nvidia-smi."
+# Check if CUDA is actually usable. Command existence is not enough.
+if command -v nvidia-smi &> /dev/null && nvidia-smi >/dev/null 2>&1; then
+    echo "[INFO] NVIDIA GPU is accessible via nvidia-smi."
 else
-    echo "[WARNING] nvidia-smi not found. Proceeding with GPU build assumption anyway."
+    echo "[ERROR] GPU-only install requires working nvidia-smi and visible /dev/nvidia* devices." >&2
+    exit 2
 fi
 
 # Upgrade pip and base dependencies
 python3 -m pip install --upgrade pip setuptools wheel
 
-# Install PyTorch with CUDA
-echo "[INFO] Installing PyTorch, Transformers, and related packages..."
-python3 -m pip install torch torchvision torchaudio
-
-# Install HF Transformers and dependencies
-python3 -m pip install transformers accelerate huggingface_hub bitsandbytes sentencepiece protobuf fastapi uvicorn pydantic jinja2
-
-# Install llama-cpp-python with CUDA support
+# Install the minimum GGUF/GPU path first. HF/PyTorch is intentionally separate:
+# Python 3.14 CUDA wheels are large and not needed for the first LM Studio/GGUF comparison.
 echo "[INFO] Installing llama-cpp-python with CUDA offload support..."
-export CMAKE_ARGS="-DLLAMA_CUDA=on"
+export CMAKE_ARGS="-DGGML_CUDA=on -DLLAMA_CUDA=on"
+export FORCE_CMAKE=1
 python3 -m pip install llama-cpp-python --upgrade --force-reinstall --no-cache-dir
+
+python3 - <<'PY'
+import llama_cpp
+supports = bool(llama_cpp.llama_cpp.llama_supports_gpu_offload())
+print(f"[INFO] llama-cpp-python gpu_offload={supports}")
+if not supports:
+    raise SystemExit("[ERROR] llama-cpp-python build does not support GPU offload")
+PY
+
+echo "[INFO] Installing lightweight runtime dependencies..."
+python3 -m pip install fastapi uvicorn pydantic jinja2
 
 echo "[INFO] Compiling C++ core if CMakeLists.txt exists in local workspaces..."
 # Check if CMake is available to build core

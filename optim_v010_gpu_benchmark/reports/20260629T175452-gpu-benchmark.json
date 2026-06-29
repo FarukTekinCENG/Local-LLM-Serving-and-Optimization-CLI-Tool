@@ -1,0 +1,176 @@
+{
+  "timestamp": "20260629T175452",
+  "model": "/home/terminal/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf",
+  "lmstudio_refs": {
+    "single_textonly_cuda_tok_s": 19.57,
+    "throughput_best_p4_q8_tok_s": 70.60070400614474,
+    "unified_v002_best_p6_q4_tok_s": 82.196567,
+    "capacity_5x_context": 81920,
+    "capacity_probe_context": 131072
+  },
+  "gpu_gate": {
+    "ok": true,
+    "checks": {
+      "nvidia_smi": {
+        "cmd": [
+          "nvidia-smi",
+          "--query-gpu=name,driver_version,memory.total",
+          "--format=csv,noheader"
+        ],
+        "returncode": 0,
+        "elapsed_sec": 1.857,
+        "output": "NVIDIA GeForce GTX 1650 Ti, 610.43.02, 4096 MiB\n"
+      },
+      "llama_server_version": {
+        "cmd": [
+          "/home/terminal/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server",
+          "--version"
+        ],
+        "returncode": 0,
+        "elapsed_sec": 0.674,
+        "output": "version: 1 (7dad2f1)\nbuilt with GNU 12.3.0 for Linux x86_64\n"
+      }
+    }
+  },
+  "native_smokes": {
+    "v003_cpp_core": {
+      "cmd": [
+        "bash",
+        "optim_v003_cpp_core/tests/smoke.sh"
+      ],
+      "returncode": 0,
+      "elapsed_sec": 0.194,
+      "output": "-- Configuring done (0.0s)\n-- Generating done (0.0s)\n-- Build files have been written to: /home/terminal/Documents/projects/git-repo/model-engine/optim_v003_cpp_core/build\n[ 33%] Built target slimserve_core\n[ 66%] Built target slimserve_core_cli\n[100%] Built target slimserve_core_tests\nslimserve_core_tests: ok\noptim_v003 smoke: ok\n"
+    },
+    "v004_hf_bridge": {
+      "cmd": [
+        "python3",
+        "optim_v004_hf_bridge/tests/smoke.py"
+      ],
+      "returncode": 0,
+      "elapsed_sec": 0.246,
+      "output": "-- Configuring done (0.0s)\n-- Generating done (0.0s)\n-- Build files have been written to: /home/terminal/Documents/projects/git-repo/model-engine/optim_v004_hf_bridge/build\n[ 33%] Built target slimserve_core\n[ 66%] Built target slimserve_bridge\n[100%] Built target slimserve_bridge_probe\nbridge_probe: ok\noptim_v004 smoke: ok\n"
+    },
+    "v005_quality_guard": {
+      "cmd": [
+        "bash",
+        "optim_v005_quality_guard/tests/smoke.sh"
+      ],
+      "returncode": 0,
+      "elapsed_sec": 0.067,
+      "output": "v005 lightweight policy smoke PASS (torch/transformers unavailable)\nv005 smoke PASS\n"
+    },
+    "v009_kv_offload": {
+      "cmd": [
+        "bash",
+        "optim_v009_kv_offload/tests/smoke.sh"
+      ],
+      "returncode": 0,
+      "elapsed_sec": 0.063,
+      "output": "=== v009 KV Offload Smoke Test ===\n=== SlimServe v009 KV Offload Smoke Test ===\n  [1] Syntax: ok\n  [2] KVBlock: ok\n  [3] Controller register: ok (blocks=8)\n  [4] Capacity estimator:\n        fp16  GPU-only : 22,009 tokens (5.4x baseline)\n        int8  GPU-only : 44,019 tokens (10.7x baseline)\n        int8 +60% CPU  : 110,047 tokens (26.9x baseline)\n  [5] Numpy round-trip: skipped (numpy not installed)\nv009 smoke PASS\n"
+    }
+  },
+  "results": [
+    {
+      "mode": "single",
+      "context": 4096,
+      "kv": "q4_0",
+      "parallel": 1,
+      "runs": 3,
+      "max_tokens": 128,
+      "mean_tok_s": 19.302,
+      "min_tok_s": 18.966,
+      "max_tok_s": 19.917,
+      "total_generated_tokens": 384,
+      "mean_latency_sec": 6.635,
+      "memory_stats": {
+        "backend": "llama_server",
+        "gpu_only": true,
+        "server_path": "/home/terminal/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server",
+        "model_path": "/home/terminal/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf",
+        "context_window": 4096,
+        "kv_quantization": "q4_0",
+        "flash_attention": true,
+        "max_sessions": 1
+      }
+    },
+    {
+      "mode": "parallel",
+      "context": 16384,
+      "kv": "q8_0",
+      "parallel": 4,
+      "max_tokens": 128,
+      "wall_sec": 14.873,
+      "aggregate_tok_s": 34.425,
+      "mean_request_tok_s": 8.63,
+      "min_request_tok_s": 8.629,
+      "max_request_tok_s": 8.631,
+      "total_generated_tokens": 512,
+      "memory_stats": {
+        "backend": "llama_server",
+        "gpu_only": true,
+        "server_path": "/home/terminal/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server",
+        "model_path": "/home/terminal/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf",
+        "context_window": 16384,
+        "kv_quantization": "q8_0",
+        "flash_attention": true,
+        "max_sessions": 4
+      }
+    },
+    {
+      "mode": "parallel",
+      "context": 24576,
+      "kv": "q4_0",
+      "parallel": 6,
+      "max_tokens": 128,
+      "wall_sec": 19.004,
+      "aggregate_tok_s": 40.412,
+      "mean_request_tok_s": 6.747,
+      "min_request_tok_s": 6.74,
+      "max_request_tok_s": 6.783,
+      "total_generated_tokens": 768,
+      "memory_stats": {
+        "backend": "llama_server",
+        "gpu_only": true,
+        "server_path": "/home/terminal/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server",
+        "model_path": "/home/terminal/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf",
+        "context_window": 24576,
+        "kv_quantization": "q4_0",
+        "flash_attention": true,
+        "max_sessions": 6
+      }
+    }
+  ],
+  "comparison": [
+    {
+      "mode": "single",
+      "context": 4096,
+      "kv": "q4_0",
+      "parallel": 1,
+      "slimserve_tok_s": 19.302,
+      "lmstudio_ref": "LM Studio single text-only CUDA",
+      "lmstudio_tok_s": 19.57,
+      "ratio_vs_lmstudio": 0.9863
+    },
+    {
+      "mode": "parallel",
+      "context": 16384,
+      "kv": "q8_0",
+      "parallel": 4,
+      "slimserve_tok_s": 34.425,
+      "lmstudio_ref": "LM Studio throughput-best p4 q8",
+      "lmstudio_tok_s": 70.60070400614474,
+      "ratio_vs_lmstudio": 0.4876
+    },
+    {
+      "mode": "parallel",
+      "context": 24576,
+      "kv": "q4_0",
+      "parallel": 6,
+      "slimserve_tok_s": 40.412,
+      "lmstudio_ref": "LM Studio unified_v002 p6 q4",
+      "lmstudio_tok_s": 82.196567,
+      "ratio_vs_lmstudio": 0.4917
+    }
+  ]
+}

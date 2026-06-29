@@ -45,7 +45,7 @@ def _detect_backend(model_path: str) -> str:
     mp = model_path.strip()
 
     if mp.endswith(".gguf"):
-        return "gguf"
+        return "llama_server"
     if mp.startswith("ollama://") or mp.startswith("lmstudio://"):
         return "gguf"
 
@@ -60,7 +60,7 @@ def _detect_backend(model_path: str) -> str:
             if gguf_files:
                 return "gguf"
         elif local.suffix == ".gguf":
-            return "gguf"
+            return "llama_server"
 
     # HuggingFace Hub ID (e.g. "meta-llama/Llama-3.2-1B")
     return "hf"
@@ -313,6 +313,9 @@ class Engine:
     # ------------------------------------------------------------------
 
     def _build_adapter(self):
+        if self.config.backend == "llama_server":
+            from .adapters.llama_server_adapter import LlamaServerAdapter
+            return LlamaServerAdapter(self.config)
         if self.config.backend == "gguf":
             from .adapters.gguf_adapter import GGUFAdapter
             return GGUFAdapter(self.config)

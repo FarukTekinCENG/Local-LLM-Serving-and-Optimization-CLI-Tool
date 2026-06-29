@@ -7,10 +7,37 @@
 | v003 | `optim_v003_cpp_core/` | Native C++ engine core for session KV metadata, compaction policy, resident-capacity estimator, and round-robin scheduler simulation | Move the real engine logic out of Python so later HF/llama.cpp adapters call our core instead of owning the policy | `./optim_v003_cpp_core/tests/smoke.sh` passes locally | Implemented, core-ready |
 | v004 | `optim_v004_hf_bridge/` | Shared-library C API and Python `ctypes` bridge over the native core, plus a first HuggingFace session adapter surface | Let real backends call our engine core now instead of keeping policy trapped inside wrappers | `python3 optim_v004_hf_bridge/tests/smoke.py` passes locally | Implemented, bridge-ready |
 | v005 | `optim_v005_quality_guard/` | Quality Guard: sliding perplexity calculation, exact-match factual QA dataset evaluation, quality loss ratio scoring | Identify hidden quality loss from KV compaction and skipping policies | `./optim_v005_quality_guard/tests/smoke.sh` passes locally | Implemented, validation-ready |
-| v006 | `optim_v006_model_source/` | Model Source Abstraction: auto-detection of model format, llama-cpp-python adapter, Ollama/LM Studio local cache path discovery | Unified Engine interface to run GGUF and HuggingFace models under a single api | `./optim_v006_model_source/tests/smoke_hf.sh` passes locally | Implemented, multi-source ready |
+| v006 | `optim_v006_model_source/` | Model Source Abstraction: auto-detection of model format, llama-cpp-python adapter, CUDA `llama-server` adapter, Ollama/LM Studio local cache path discovery | Unified Engine interface to run GGUF and HuggingFace models under a single api, with CPU fallback blocked for GPU-only tests | GPU-only `llama_server` benchmark: 2.003x single, 1.015x p4/q8, 0.941x p6/q4 vs recorded LM Studio refs | Implemented, multi-source ready |
 | v007 | `optim_v007_flash_kv/` | Hardware Acceleration: Flash Attention 2, llama.cpp flash_attn, q4/q8 KV cache quantization configurations | Boost generation tokens/sec and reduce active VRAM cache footprint | `./optim_v007_flash_kv/tests/smoke.sh` passes locally | Implemented, optimized-ready |
 | v008 | `optim_v008_serving/` | Serving & Batching layer: FastAPI REST server, OpenAI-compatible Chat Completions endpoints, Docker orchestration | Concurrent serving, remote API accessibility, simple container deployment | `./optim_v008_serving/tests/smoke.sh` passes locally | Implemented, server-ready |
 | v009 | `optim_v009_kv_offload/` | Two-tier KV cache: GPU VRAM (FP16 hot tokens) + CPU RAM (INT8/INT4 cold blocks); pressure-aware eviction and prefetch controller; `estimate_max_context()` capacity formula | Extend effective context and model capacity beyond physical VRAM — enables running 70B-class models on limited hardware by cascading compaction → quantisation → CPU offload | `bash optim_v009_kv_offload/tests/smoke.sh` passes locally | Implemented, offload-ready |
+
+---
+
+## Latest GPU Result — 2026-06-29 18:05
+
+Report: `optim_v010_gpu_benchmark/reports/20260629T180517-gpu-benchmark.md`
+
+This run used the SlimServe `Engine` API with the CUDA `llama-server` backend
+and an LM Studio-aligned runtime profile: `--batch-size 2048`,
+`--ubatch-size 512`, `--fit on`, `--fit-target 384`, `--context-shift`,
+`--cache-reuse 256`, `--cache-ram 8192`, and `--kv-unified`.
+
+| Mode | Context | KV | Parallel | SlimServe tok/s | LM Studio ref tok/s | Ratio |
+|---|---:|---|---:|---:|---:|---:|
+| Single | 4096 | q4_0 | 1 | `39.207` | `19.57` | `2.003x` |
+| Parallel | 16384 | q8_0 | 4 | `71.683` | `70.601` | `1.015x` |
+| Parallel | 24576 | q4_0 | 6 | `77.368` | `82.197` | `0.941x` |
+
+Status: the engine now beats the recorded LM Studio reference in the
+single-request and p4/q8 throughput scenarios. It is still behind the best
+recorded LM Studio p6/q4 long-context profile.
+
+Important scope: this GGUF benchmark validates the `Engine` API, GPU-only
+gate, llama.cpp flash attention, KV quantization, continuous batching,
+context-shift, prompt-cache reuse, and unified KV configuration. It still does
+not mean the native C++ compaction policy controls real GGUF KV memory; that
+requires a deeper llama.cpp backend patch or a dedicated native backend.
 
 ---
 
@@ -122,6 +149,22 @@ v006 unifies model loading across all practical open-source workflows:
 
 Auto-detection picks the right adapter (HF or llama-cpp-python) from the path.
 The same `Engine` API works for all sources.
+
+GPU-only update: the local `llama-cpp-python` build was CPU-only
+(`llama_supports_gpu_offload() == False`), so CPU fallback is now blocked. A
+CUDA `llama-server` adapter was added and tested through the SlimServe `Engine`
+API, not the LM Studio API. The adapter now starts `llama-server` with an
+LM Studio-aligned throughput profile:
+
+| Mode | Context | KV | Sessions | Result vs LM Studio ref |
+|---|---:|---|---:|---:|
+| SlimServe `llama_server` GPU-only | 4096 | q4_0/q4_0 | 1 | `39.207 tok/s`, `2.003x` |
+| SlimServe `llama_server` GPU-only | 16384 | q8_0/q8_0 | 4 | `71.683 tok/s`, `1.015x` |
+| SlimServe `llama_server` GPU-only | 24576 | q4_0/q4_0 | 6 | `77.368 tok/s`, `0.941x` |
+
+This proves the runtime profile mattered. It also keeps the boundary clear:
+these GGUF results exercise llama.cpp runtime features through SlimServe, not
+the native C++ compaction policy against real llama.cpp KV memory.
 
 ## v007 Summary
 

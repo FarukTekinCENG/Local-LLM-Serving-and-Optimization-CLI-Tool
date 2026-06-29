@@ -76,6 +76,59 @@ def main():
         help="Context window length"
     )
     parser.add_argument(
+        "--backend",
+        type=str,
+        default="auto",
+        choices=["auto", "hf", "gguf", "llama_server"],
+        help="Backend to use. For GPU-only GGUF tests prefer llama_server."
+    )
+    parser.add_argument(
+        "--max-sessions",
+        type=int,
+        default=1,
+        help="Maximum parallel sessions/slots for serving backends"
+    )
+    parser.add_argument(
+        "--server-port",
+        type=int,
+        default=18161,
+        help="Local llama-server port for llama_server backend"
+    )
+    parser.add_argument(
+        "--server-batch-size",
+        type=int,
+        default=2048,
+        help="llama-server logical batch size"
+    )
+    parser.add_argument(
+        "--server-ubatch-size",
+        type=int,
+        default=512,
+        help="llama-server physical micro-batch size"
+    )
+    parser.add_argument(
+        "--server-cache-reuse",
+        type=int,
+        default=256,
+        help="llama-server prompt-cache reuse chunk size; 0 disables reuse"
+    )
+    parser.add_argument(
+        "--server-fit-target-mib",
+        type=int,
+        default=384,
+        help="llama-server --fit target margin per GPU in MiB"
+    )
+    parser.add_argument(
+        "--no-server-context-shift",
+        action="store_true",
+        help="Disable llama-server context shift"
+    )
+    parser.add_argument(
+        "--no-server-kv-unified",
+        action="store_true",
+        help="Disable llama-server unified KV buffer"
+    )
+    parser.add_argument(
         "--kv-quant",
         type=str,
         default="q8_0",
@@ -93,7 +146,16 @@ def main():
     # Configure engine settings
     config = EngineConfig(
         model_path=args.model,
+        backend=args.backend,
         context_window=args.context_window,
+        max_sessions=args.max_sessions,
+        server_port=args.server_port,
+        server_batch_size=args.server_batch_size,
+        server_ubatch_size=args.server_ubatch_size,
+        server_cache_reuse=args.server_cache_reuse,
+        server_fit_target_mib=args.server_fit_target_mib,
+        server_context_shift=not args.no_server_context_shift,
+        server_kv_unified=not args.no_server_kv_unified,
         kv_compaction_enabled=not args.no_compaction,
         layer_skip_enabled=not args.no_skip,
         kv_quantization=args.kv_quant,

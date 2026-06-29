@@ -24,12 +24,14 @@ class EngineConfig:
     model_path : str
         HF model id, local directory path, or GGUF file path.
     backend : str
-        "hf" | "gguf" | "auto". Auto-detected from model_path if "auto".
+        "hf" | "gguf" | "llama_server" | "auto". Auto-detected from model_path if "auto".
     device : str
         "cuda" | "cpu" | "mps". Default: "cuda".
     n_gpu_layers : int
         GGUF only: number of transformer layers to offload to GPU.
         -1 = all layers (recommended for full GPU inference).
+    require_gpu : bool
+        If True, adapters must fail instead of silently falling back to CPU.
     context_window : int
         Maximum context length in tokens.
     max_sessions : int
@@ -80,9 +82,10 @@ class EngineConfig:
 
     # ── Core ──────────────────────────────────────────────────────────
     model_path: str = ""
-    backend: str = "auto"           # "hf" | "gguf" | "auto"
+    backend: str = "auto"           # "hf" | "gguf" | "llama_server" | "auto"
     device: str = "cuda"
     n_gpu_layers: int = -1          # GGUF: -1 = all layers on GPU
+    require_gpu: bool = True
 
     # ── Context ───────────────────────────────────────────────────────
     context_window: int = 8192
@@ -111,6 +114,26 @@ class EngineConfig:
     flash_attention: bool = True
     kv_quantization: str = "q8_0"   # "f16" | "q8_0" | "q4_0"
     num_threads: int = -1            # -1 = auto
+
+    # llama-server CUDA backend path. This is used when Python bindings are
+    # CPU-only but a GPU llama.cpp server binary is available locally.
+    llama_server_path: str = ""
+    cuda_vendor_path: str = ""
+    server_host: str = "127.0.0.1"
+    server_port: int = 18161
+    server_batch_size: int = 2048
+    server_ubatch_size: int = 512
+    server_fit: bool = True
+    server_fit_target_mib: int = 384
+    server_fit_min_context: int = 4096
+    server_context_shift: bool = True
+    server_cache_prompt: bool = True
+    server_cache_reuse: int = 256
+    server_cache_ram_mib: int = 8192
+    server_kv_unified: bool = True
+    server_cache_idle_slots: bool = True
+    server_threads_http: int = -1
+    server_slot_prompt_similarity: float = 0.10
 
     # ── Misc ──────────────────────────────────────────────────────────
     verbose: bool = False
