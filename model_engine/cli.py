@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib.util
 import json
 import os
 import subprocess
@@ -66,7 +67,11 @@ def build_parser() -> argparse.ArgumentParser:
         "native-benchmark",
         help="Benchmark live HuggingFace inference with the native C++ bridge",
     )
-    native_benchmark_parser.add_argument("--model", required=True, help="HF model id or local HF model directory")
+    native_benchmark_parser.add_argument(
+        "--model",
+        required=True,
+        help="HF model id or existing local HF model directory; do not pass a placeholder path",
+    )
     native_benchmark_parser.add_argument("--runs", type=int, default=1)
     native_benchmark_parser.add_argument("--parallel", type=int, default=1)
     native_benchmark_parser.add_argument("--context-window", type=int, default=4096)
@@ -83,6 +88,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Repeat the prompt text to exercise longer prompt/KV paths",
     )
+    native_benchmark_parser.add_argument("--kv-min-context-len", type=int, default=1024)
+    native_benchmark_parser.add_argument("--kv-compaction-interval", type=int, default=8)
+    native_benchmark_parser.add_argument("--kv-compaction-threshold", type=float, default=0.30)
+    native_benchmark_parser.add_argument("--kv-max-dead-ratio", type=float, default=0.30)
+    native_benchmark_parser.add_argument("--kv-recent-window", type=int, default=256)
+    native_benchmark_parser.add_argument("--kv-prefix-protect", type=int, default=128)
+    native_benchmark_parser.add_argument("--native-anchor-stride", type=int, default=128)
+    native_benchmark_parser.add_argument(
+        "--native-attention-scores",
+        action="store_true",
+        help="Feed HF attention scores into the native C++ compaction policy",
+    )
     native_benchmark_parser.add_argument("--device", choices=["auto", "cuda", "cpu", "mps"], default="auto")
     native_benchmark_parser.add_argument("--output-root", default=str(ROOT / "tests"))
     native_benchmark_parser.add_argument("--baseline-api-base", help="Optional OpenAI-compatible external baseline")
@@ -92,6 +109,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-native-fallback",
         action="store_true",
         help="Do not fail engine-native-cpp if the bridge library is unavailable",
+    )
+    native_benchmark_parser.add_argument(
+        "--require-native-compaction",
+        action="store_true",
+        help="Return non-zero unless engine-native-cpp records at least one native compaction event",
     )
 
     generate_parser = sub.add_parser("generate", help="Run a model through the engine")
@@ -297,6 +319,79 @@ def _native_benchmark_device(requested: str) -> str:
     return "cpu"
 
 
+def _missing_python_modules(module_names: List[str]) -> List[str]:
+    return [name for name in module_names if importlib.util.find_spec(name) is None]
+
+
+def _looks_like_placeholder_model_ref(model: str) -> bool:
+    normalized = model.strip().lower()
+    return normalized in {
+        "/path/to/huggingface-model",
+        "/path/to/hf-model",
+        "/path/to/model",
+        "path/to/huggingface-model",
+        "path/to/hf-model",
+        "path/to/model",
+    } or normalized.startswith("/path/to/")
+
+
+def _is_local_model_path(model: str) -> bool:
+    path = Path(model).expanduser()
+    return path.is_absolute() or model.startswith(("./", "../", "~"))
+
+
+def _validate_local_model_reference(model: str, command_name: str) -> None:
+    if not _is_local_model_path(model):
+        return
+    path = Path(model).expanduser()
+    if path.exists():
+        return
+    raise FileNotFoundError(
+        f"{command_name} model path not found: {path}. "
+        "If this is a GGUF file, pass the full path as one shell argument on a single line."
+    )
+
+
+def _validate_native_benchmark_inputs(args) -> None:
+    model = args.model.strip()
+    if not model:
+        raise ValueError("native-benchmark --model cannot be empty")
+    if _looks_like_placeholder_model_ref(model):
+        raise ValueError(
+            "native-benchmark --model must be a real HuggingFace model id or local HF directory. "
+            "Replace the placeholder with a path like /home/terminal/models/my-hf-model or a Hub id."
+        )
+    if model.endswith(".gguf"):
+        raise ValueError(
+            "native-benchmark requires a HuggingFace-format model, not a GGUF file. "
+            "Use benchmark-matrix with config/benchmark_specs/lmstudio_gemma4_engine_value.json "
+            "for Gemma4 E4B GGUF runtime benchmarks."
+        )
+    catalog_spec = lookup_model_spec(model)
+    if catalog_spec is not None and catalog_spec.backend != "hf":
+        raise ValueError(
+            f"native-benchmark cannot use catalog model '{catalog_spec.name}' because it is "
+            f"backend={catalog_spec.backend}. Native C++ bridge benchmarking currently requires "
+            "a HuggingFace-format model directory or HF Hub id."
+        )
+    if _is_local_model_path(model) and not Path(model).expanduser().exists():
+        raise FileNotFoundError(f"HuggingFace model directory not found: {model}")
+
+    missing = _missing_python_modules(["torch", "transformers", "huggingface_hub"])
+    if missing:
+        raise RuntimeError(
+            "native-benchmark requires Python packages missing from the active environment: "
+            f"{', '.join(missing)}. Install them in this environment, for example: "
+            "python -m pip install torch transformers huggingface_hub. "
+            "--skip-native-smoke only skips the C++ bridge smoke; it does not remove HF runtime dependencies."
+        )
+    if args.device == "cuda":
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("native-benchmark --device cuda requires torch.cuda.is_available() == True")
+
+
 def _native_benchmark_spec(args) -> Dict[str, Any]:
     prompt = " ".join([args.prompt.strip()] * max(1, int(args.prompt_repeat)))
     device = _native_benchmark_device(args.device)
@@ -329,6 +424,12 @@ def _native_benchmark_spec(args) -> Dict[str, Any]:
                 "native_core_required": False,
                 "flash_attention": False,
                 "kv_compaction_enabled": True,
+                "kv_min_context_len": int(args.kv_min_context_len),
+                "kv_compaction_interval": int(args.kv_compaction_interval),
+                "kv_compaction_threshold": float(args.kv_compaction_threshold),
+                "kv_max_dead_ratio": float(args.kv_max_dead_ratio),
+                "kv_recent_window": int(args.kv_recent_window),
+                "kv_prefix_protect": int(args.kv_prefix_protect),
                 "layer_skip_enabled": False,
                 "require_gpu": device == "cuda",
             },
@@ -367,6 +468,14 @@ def _native_benchmark_spec(args) -> Dict[str, Any]:
                 "native_core_required": not args.allow_native_fallback,
                 "flash_attention": False,
                 "kv_compaction_enabled": True,
+                "kv_min_context_len": int(args.kv_min_context_len),
+                "kv_compaction_interval": int(args.kv_compaction_interval),
+                "kv_compaction_threshold": float(args.kv_compaction_threshold),
+                "kv_max_dead_ratio": float(args.kv_max_dead_ratio),
+                "kv_recent_window": int(args.kv_recent_window),
+                "kv_prefix_protect": int(args.kv_prefix_protect),
+                "native_anchor_stride": int(args.native_anchor_stride),
+                "native_importance_from_attention": bool(args.native_attention_scores),
                 "layer_skip_enabled": False,
                 "require_gpu": device == "cuda",
             },
@@ -394,6 +503,7 @@ def _native_benchmark_spec(args) -> Dict[str, Any]:
 
 
 def command_native_benchmark(args) -> int:
+    _validate_native_benchmark_inputs(args)
     if not args.skip_native_smoke:
         smoke_result = command_native_smoke(argparse.Namespace(no_build=False))
         if smoke_result != 0:
@@ -404,6 +514,29 @@ def command_native_benchmark(args) -> int:
         spec_path = Path(handle.name)
     result = run_generic_benchmark(spec_path, Path(args.output_root))
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    if args.require_native_compaction:
+        native_rows = [
+            row
+            for row in result.get("summary", [])
+            if row.get("runner_name") == "engine-native-cpp"
+        ]
+        native_compactions = sum(int(row.get("native_compaction_events", 0)) for row in native_rows)
+        if native_compactions <= 0:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "engine-native-cpp completed without a native compaction event",
+                        "hint": (
+                            "Use a longer prompt, increase --prompt-repeat, lower --kv-min-context-len, "
+                            "or lower --kv-compaction-threshold for a compaction-focused benchmark."
+                        ),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 2
     return 0
 
 
@@ -597,6 +730,7 @@ def _write_report(run_dir: Path, report: Dict[str, Any], sample_rows: List[Dict[
 
 
 def command_compare(args) -> int:
+    _validate_local_model_reference(args.model, "compare")
     suite = load_suite(args.suite)
     engine_runner = _engine_runner_from_args(args)
     baseline_runner = default_baseline_runner(
@@ -646,6 +780,7 @@ def command_compare(args) -> int:
 
 
 def command_benchmark(args) -> int:
+    _validate_local_model_reference(args.model, "benchmark")
     suite = load_suite(args.suite)
     engine_runner = _engine_runner_from_args(args)
     samples = engine_runner.run_suite(suite, args.runs)

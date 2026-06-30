@@ -88,6 +88,18 @@ void slimserve_session_append_token(slimserve_session_handle_t* handle) {
   slimserve::append_token(handle->state);
 }
 
+void slimserve_session_update_token_importance(
+    slimserve_session_handle_t* handle,
+    const double* scores,
+    size_t count,
+    double beta) {
+  if (handle == nullptr || scores == nullptr || count == 0) {
+    return;
+  }
+  std::vector<double> values(scores, scores + count);
+  slimserve::update_token_importance(handle->state, values, beta);
+}
+
 slimserve_compaction_event_t slimserve_session_maybe_compact(slimserve_session_handle_t* handle) {
   if (handle == nullptr) {
     return {};
@@ -101,6 +113,13 @@ size_t slimserve_session_collect_active_indices(
     size_t capacity) {
   if (handle == nullptr || out_indices == nullptr) {
     return 0;
+  }
+  if (!handle->state.last_compaction_active_indices.empty()) {
+    const size_t count = std::min(capacity, handle->state.last_compaction_active_indices.size());
+    for (size_t i = 0; i < count; ++i) {
+      out_indices[i] = handle->state.last_compaction_active_indices[i];
+    }
+    return count;
   }
   size_t written = 0;
   for (size_t i = 0; i < handle->state.dead_mask.size() && written < capacity; ++i) {

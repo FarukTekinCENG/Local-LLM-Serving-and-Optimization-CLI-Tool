@@ -7,6 +7,22 @@ dependencies = [
     "huggingface_hub>=0.23",
 ]
 
+[project.optional-dependencies]
+hf = [
+    "accelerate",
+    "torch",
+    "transformers",
+]
+gguf = [
+    "llama-cpp-python",
+]
+bench = [
+    "numpy",
+]
+dev = [
+    "pytest",
+]
+
 [project.scripts]
 model-engine = "model_engine.cli:main"
 

@@ -40,7 +40,7 @@
       "title": "Flash attention + KV quantization",
       "scope": "HF + GGUF runtime",
       "runnable": true,
-      "notes": "Throughput-focused acceleration layer."
+      "notes": "Throughput-focused acceleration layer. Residual layer skipping is not enabled in production presets until model hooks are implemented."
     },
     {
       "id": "v009",
@@ -83,7 +83,7 @@
       "config_patch": {
         "flash_attention": true,
         "kv_compaction_enabled": true,
-        "layer_skip_enabled": true,
+        "layer_skip_enabled": false,
         "kv_quantization": "q8_0"
       },
       "backend_defaults": {
@@ -109,7 +109,7 @@
         "kv_prefix_protect": 64,
         "kv_max_dead_ratio": 0.4,
         "kv_lambda_coef": 0.3,
-        "layer_skip_enabled": true,
+        "layer_skip_enabled": false,
         "layer_skip_epsilon": 0.012,
         "layer_skip_max_ratio": 0.25,
         "kv_quantization": "q4_0"
@@ -137,7 +137,7 @@
         "kv_prefix_protect": 256,
         "kv_max_dead_ratio": 0.35,
         "kv_lambda_coef": 0.4,
-        "layer_skip_enabled": true,
+        "layer_skip_enabled": false,
         "kv_quantization": "q8_0"
       },
       "backend_defaults": {

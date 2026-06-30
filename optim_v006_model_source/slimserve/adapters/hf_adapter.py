@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import importlib.util
 import logging
 import sys
 import time
@@ -24,6 +25,10 @@ from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 
 logger = logging.getLogger("slimserve.hf_adapter")
+
+
+def _has_accelerate() -> bool:
+    return importlib.util.find_spec("accelerate") is not None
 
 try:
     import torch
@@ -127,11 +132,16 @@ class HFAdapter(BaseAdapter):
         logger.info("Loading HF model: %s", self.config.model_path)
         t0 = time.time()
 
-        model_kwargs: Dict[str, Any] = {
-            "torch_dtype": torch.bfloat16 if self._supports_bf16() else torch.float16,
-            "device_map": "auto" if self.device == "cuda" else self.device,
-            "low_cpu_mem_usage": True,
-        }
+        if self.device == "cuda":
+            dtype = torch.bfloat16 if self._supports_bf16() else torch.float16
+        else:
+            dtype = torch.float32
+
+        model_kwargs: Dict[str, Any] = {"torch_dtype": dtype}
+        use_device_map = self.device == "cuda" and _has_accelerate()
+        if use_device_map:
+            model_kwargs["device_map"] = "auto"
+            model_kwargs["low_cpu_mem_usage"] = True
 
         # Flash Attention 2
         if self.config.flash_attention:
@@ -155,6 +165,8 @@ class HFAdapter(BaseAdapter):
                 trust_remote_code=True,
                 **model_kwargs,
             )
+            if not use_device_map:
+                self.model.to(self.device)
             self.model.eval()
         except Exception as flash_err:
             # Retry without flash attention
@@ -168,6 +180,8 @@ class HFAdapter(BaseAdapter):
                     trust_remote_code=True,
                     **model_kwargs,
                 )
+                if not use_device_map:
+                    self.model.to(self.device)
                 self.model.eval()
             else:
                 raise
@@ -251,6 +265,10 @@ class HFAdapter(BaseAdapter):
                     and session.absolute_position == 0
                     and session.native_bridge is not None
                 )
+                native_scores_enabled = (
+                    session.native_bridge is not None
+                    and bool(getattr(self.config, "native_importance_from_attention", False))
+                )
                 # --- Layer skip decisions (pre-step) ---
                 # (Skip hooks installed in the model forward via context manager
                 #  is complex; instead we record stats post-forward and skip
@@ -261,7 +279,8 @@ class HFAdapter(BaseAdapter):
                     "input_ids": input_ids,
                     "past_key_values": new_past,
                     "use_cache": True,
-                    "output_attentions": self.config.kv_compaction_enabled and session.native_bridge is None,
+                    "output_attentions": self.config.kv_compaction_enabled
+                    and (session.native_bridge is None or native_scores_enabled),
                 }
                 if position_offset > 0 or step > 0:
                     model_inputs["cache_position"] = cache_position
@@ -270,6 +289,8 @@ class HFAdapter(BaseAdapter):
 
                 logits = outputs.logits[:, -1, :]  # (1, vocab)
                 new_past = outputs.past_key_values
+                if native_scores_enabled and outputs.attentions is not None:
+                    self._update_native_importance(session, outputs.attentions)
                 if session.native_bridge is not None and not native_input_already_registered:
                     new_past = self._advance_native_core(session, new_past, input_len)
 
@@ -298,7 +319,7 @@ class HFAdapter(BaseAdapter):
                 if (
                     self.config.kv_compaction_enabled
                     and session.native_bridge is None
-                    and position_offset >= 1024
+                    and position_offset >= int(self.config.kv_min_context_len)
                     and step % self.config.kv_compaction_interval == 0
                     and position_offset > (
                         self.config.kv_recent_window + self.config.kv_prefix_protect + 128
@@ -473,14 +494,11 @@ class HFAdapter(BaseAdapter):
         seq_len: int,
     ) -> None:
         """Update per-token attention EMA scores."""
-        # Average across all layers and heads: shape (seq_len,)
         beta = 0.9
         try:
-            # attentions: tuple of (1, H, 1, K) tensors
-            attn_stack = torch.stack(
-                [a.squeeze(0).mean(0)[-1] for a in attentions], dim=0
-            )  # (L, K)
-            mean_attn = attn_stack.mean(0).cpu()  # (K,)
+            mean_attn = self._mean_attention_scores(attentions)
+            if mean_attn is None:
+                return
             current_len = mean_attn.shape[0]
 
             if session.attention_ema is None or session.attention_ema.shape[0] != current_len:
@@ -489,6 +507,41 @@ class HFAdapter(BaseAdapter):
                 session.attention_ema = beta * session.attention_ema + (1 - beta) * mean_attn
         except Exception:
             pass  # Don't crash on attention shape issues
+
+    def _update_native_importance(self, session: _SessionState, attentions: tuple) -> None:
+        if session.native_bridge is None:
+            return
+        try:
+            mean_attn = self._mean_attention_scores(attentions)
+            if mean_attn is None:
+                return
+            scores = mean_attn.tolist()
+            session.native_bridge.update_token_importance(scores, float(self.config.kv_ema_beta))
+        except Exception as exc:
+            session.native_last_error = f"native importance update skipped: {exc}"
+
+    def _mean_attention_scores(self, attentions: tuple) -> Optional["torch.Tensor"]:
+        if not attentions:
+            return None
+        vectors = []
+        for layer_attn in attentions:
+            if layer_attn is None or not hasattr(layer_attn, "numel") or layer_attn.numel() == 0:
+                continue
+            squeezed = layer_attn.squeeze(0)
+            if squeezed.numel() == 0 or squeezed.shape[-1] == 0:
+                continue
+            if squeezed.dim() >= 3:
+                vector = squeezed.mean(0)[-1]
+            elif squeezed.dim() == 2:
+                vector = squeezed.mean(0)
+            else:
+                vector = squeezed.reshape(-1)
+            if vector.numel() == 0:
+                continue
+            vectors.append(vector.detach().float().cpu())
+        if not vectors:
+            return None
+        return torch.stack(vectors, dim=0).mean(0)
 
     def _init_native_core(self) -> None:
         if not getattr(self.config, "native_core_enabled", True):
@@ -537,11 +590,18 @@ class HFAdapter(BaseAdapter):
         kv_heads = int(getattr(model_config, "num_key_value_heads", attn_heads))
         hidden_size = int(getattr(model_config, "hidden_size", attn_heads * 128))
         head_dim = max(1, hidden_size // max(1, attn_heads))
+        minimum_safe_window = max(
+            1,
+            int(self.config.kv_prefix_protect) + int(self.config.kv_recent_window) + 1,
+        )
         min_context = max(
             int(prompt_tokens),
             min(
                 int(self.config.context_window),
-                max(1024, int(self.config.kv_prefix_protect + self.config.kv_recent_window + 128)),
+                max(
+                    int(self.config.kv_min_context_len),
+                    minimum_safe_window,
+                ),
             ),
         )
         return self._native_bridge_config_cls(
@@ -552,6 +612,7 @@ class HFAdapter(BaseAdapter):
             compaction_threshold=float(self.config.kv_compaction_threshold),
             max_dead_per_round=float(self.config.kv_max_dead_ratio),
             max_total_dead=float(self.config.kv_max_dead_ratio),
+            anchor_stride=max(0, int(self.config.native_anchor_stride)),
             num_layers=num_layers,
             num_kv_heads=kv_heads,
             head_dim=head_dim,
@@ -645,7 +706,7 @@ class HFAdapter(BaseAdapter):
             attention_ema=ema,
             recent_window=self.config.kv_recent_window,
             prefix_protect=self.config.kv_prefix_protect,
-            lambda_coef=0.5,
+            lambda_coef=self.config.kv_lambda_coef,
             max_dead_ratio=self.config.kv_max_dead_ratio,
         )
 

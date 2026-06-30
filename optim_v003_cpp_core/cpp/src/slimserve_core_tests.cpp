@@ -3,6 +3,7 @@
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -53,6 +54,49 @@ int main() {
   require(schedule.front().session_id == 0, "schedule order mismatch");
   require(schedule[1].session_id == 1, "schedule order mismatch");
   require(schedule[2].session_id == 2, "schedule order mismatch");
+
+  slimserve::EngineConfig index_cfg;
+  index_cfg.min_context_len = 32;
+  index_cfg.prefix_protect = 4;
+  index_cfg.recent_window = 4;
+  index_cfg.anchor_stride = 8;
+  index_cfg.compaction_interval = 1;
+  index_cfg.compaction_threshold = 0.20;
+  index_cfg.max_dead_per_round = 0.50;
+  index_cfg.max_total_dead = 0.80;
+  slimserve::SessionState index_state = slimserve::initialize_session(index_cfg, 8, 32);
+  slimserve::append_token(index_state);
+  const slimserve::CompactionEvent index_event = slimserve::maybe_compact(index_cfg, index_state);
+  require(index_event.old_len == 33, "index event old_len mismatch");
+  require(index_event.new_len == 17, "index event new_len mismatch");
+  const std::vector<std::size_t> expected{
+      0, 1, 2, 3, 8, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+  require(index_state.last_compaction_active_indices == expected, "active indices must refer to old KV slots");
+
+  slimserve::EngineConfig score_cfg;
+  score_cfg.min_context_len = 32;
+  score_cfg.prefix_protect = 4;
+  score_cfg.recent_window = 4;
+  score_cfg.anchor_stride = 8;
+  score_cfg.compaction_interval = 1;
+  score_cfg.compaction_threshold = 0.02;
+  score_cfg.max_dead_per_round = 0.04;
+  score_cfg.max_total_dead = 0.80;
+  slimserve::SessionState score_state = slimserve::initialize_session(score_cfg, 9, 32);
+  slimserve::append_token(score_state);
+  std::vector<double> scores(33, 1.0);
+  scores[21] = 0.0;
+  slimserve::update_token_importance(score_state, scores, 0.0);
+  const slimserve::CompactionEvent score_event = slimserve::maybe_compact(score_cfg, score_state);
+  require(score_event.old_len == 33, "score event old_len mismatch");
+  require(score_event.new_len == 32, "score event new_len mismatch");
+  std::vector<std::size_t> expected_score;
+  for (std::size_t i = 0; i < 33; ++i) {
+    if (i != 21) {
+      expected_score.push_back(i);
+    }
+  }
+  require(score_state.last_compaction_active_indices == expected_score, "importance score should drive native drop selection");
 
   std::cout << "slimserve_core_tests: ok\n";
   return 0;

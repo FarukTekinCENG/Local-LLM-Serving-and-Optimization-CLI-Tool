@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import statistics
@@ -20,6 +21,10 @@ ensure_repo_imports()
 from slimserve import Engine, EngineConfig  # type: ignore
 from slimserve.adapters.gguf_adapter import resolve_gguf_path  # type: ignore
 from slimserve.engine import _detect_backend  # type: ignore
+
+
+def _has_accelerate() -> bool:
+    return importlib.util.find_spec("accelerate") is not None
 
 
 @dataclass
@@ -247,13 +252,17 @@ class NativeHFRunner(BenchmarkRunner):
         tokenizer = AutoTokenizer.from_pretrained(self.model, trust_remote_code=True)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
-        model = AutoModelForCausalLM.from_pretrained(
-            self.model,
-            trust_remote_code=True,
-            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
-            device_map="auto" if torch.cuda.is_available() else "cpu",
-            low_cpu_mem_usage=True,
-        )
+        use_device_map = torch.cuda.is_available() and _has_accelerate()
+        model_kwargs = {
+            "trust_remote_code": True,
+            "torch_dtype": torch.float16 if torch.cuda.is_available() else torch.float32,
+        }
+        if use_device_map:
+            model_kwargs["device_map"] = "auto"
+            model_kwargs["low_cpu_mem_usage"] = True
+        model = AutoModelForCausalLM.from_pretrained(self.model, **model_kwargs)
+        if not use_device_map:
+            model.to("cuda" if torch.cuda.is_available() else "cpu")
         model.eval()
         prompts = suite["prompts"]
         max_new_tokens = suite["max_new_tokens"]

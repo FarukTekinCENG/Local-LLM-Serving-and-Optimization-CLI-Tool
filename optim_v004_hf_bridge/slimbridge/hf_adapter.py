@@ -30,6 +30,9 @@ class HFSessionBridge:
         self.session.append_token()
         return self.session.maybe_compact()
 
+    def update_token_importance(self, scores: list[float], beta: float = 0.9) -> None:
+        self.session.update_token_importance(scores, beta)
+
     def maybe_collect_active_indices(self, compaction_event: dict) -> Optional[list[int]]:
         if compaction_event["new_len"] == 0 or compaction_event["old_len"] == 0:
             return None

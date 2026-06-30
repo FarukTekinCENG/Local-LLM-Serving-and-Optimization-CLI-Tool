@@ -35,6 +35,23 @@ with BridgeSession(BridgeConfig(min_context_len=1024, compaction_interval=4, com
     assert summary["compaction_count"] > 0
     assert summary["seq_len"] < 2064
     assert summary["active_tokens"] + summary["dead_tokens"] == summary["seq_len"]
+with BridgeSession(BridgeConfig(min_context_len=32, prefix_protect=4, recent_window=4, anchor_stride=8, compaction_interval=1, compaction_threshold=0.2, max_dead_per_round=0.5, max_total_dead=0.8), 12, 32) as sess:
+    sess.append_token()
+    event = sess.maybe_compact()
+    assert event["old_len"] == 33
+    assert event["new_len"] == 17
+    assert event["dropped"] == 16
+    assert sess.active_indices() == [0, 1, 2, 3, 8, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+with BridgeSession(BridgeConfig(min_context_len=32, prefix_protect=4, recent_window=4, anchor_stride=8, compaction_interval=1, compaction_threshold=0.02, max_dead_per_round=0.04, max_total_dead=0.8), 13, 32) as sess:
+    sess.append_token()
+    scores = [1.0] * 33
+    scores[21] = 0.0
+    sess.update_token_importance(scores, beta=0.0)
+    event = sess.maybe_compact()
+    assert event["old_len"] == 33
+    assert event["new_len"] == 32
+    assert event["dropped"] == 1
+    assert sess.active_indices() == [i for i in range(33) if i != 21]
 """
     subprocess.run(["python3", "-c", code], cwd=str(ROOT), env={"PYTHONPATH": str(ROOT)}, check=True)
 

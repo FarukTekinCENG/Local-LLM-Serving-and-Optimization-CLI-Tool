@@ -4,12 +4,18 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
 from model_engine.bootstrap import ROOT
-from model_engine.cli import main
-from model_engine.generic_benchmark import _build_comparisons, _raw_llama_args, _runner_config_for_scenario
+from model_engine.cli import _validate_native_benchmark_inputs, main
+from model_engine.generic_benchmark import (
+    _build_comparisons,
+    _engine_runtime_meta,
+    _raw_llama_args,
+    _runner_config_for_scenario,
+)
 from model_engine.model_registry import (
     default_model_cache_dir,
     install_hf_gguf,
@@ -27,6 +33,11 @@ class ProductSurfaceTests(unittest.TestCase):
         presets = load_presets()
         self.assertIn("balanced", presets)
         self.assertIn("throughput", presets)
+
+    def test_production_presets_do_not_claim_layer_skip(self) -> None:
+        presets = load_presets()
+        for name in ("balanced", "throughput", "capacity"):
+            self.assertFalse(presets[name].config_patch["layer_skip_enabled"])
 
     def test_inventory_mentions_non_runnable_v009(self) -> None:
         inventory = {item["id"]: item for item in optimization_inventory()}
@@ -83,6 +94,38 @@ class ProductSurfaceTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 main(["native-benchmark", "--help"])
         self.assertEqual(ctx.exception.code, 0)
+
+    def test_native_benchmark_rejects_gguf_model_refs(self) -> None:
+        with self.assertRaises(ValueError):
+            _validate_native_benchmark_inputs(
+                SimpleNamespace(
+                    model="/tmp/model.gguf",
+                    device="auto",
+                )
+            )
+
+    def test_native_benchmark_rejects_non_hf_catalog_models(self) -> None:
+        with self.assertRaises(ValueError):
+            _validate_native_benchmark_inputs(
+                SimpleNamespace(
+                    model="gemma-4-e4b-text-only",
+                    device="auto",
+                )
+            )
+
+    def test_compare_rejects_missing_local_model_path_early(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(io.StringIO()):
+            result = main(["compare", "--model", "/tmp/missing-model.gguf"])
+        self.assertEqual(result, 1)
+        self.assertIn("compare model path not found", err.getvalue())
+
+    def test_benchmark_rejects_missing_local_model_path_early(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(io.StringIO()):
+            result = main(["benchmark", "--model", "/tmp/missing-model.gguf"])
+        self.assertEqual(result, 1)
+        self.assertIn("benchmark model path not found", err.getvalue())
 
     def test_config_prints_continue_compatible_openai_endpoint(self) -> None:
         out = io.StringIO()
@@ -273,6 +316,51 @@ class ProductSurfaceTests(unittest.TestCase):
         self.assertIn("--no-ui", args)
         self.assertEqual(args[args.index("--alias") + 1], "gemma-4-e4b-text-only")
         self.assertEqual(args[args.index("--gpu-layers") + 1], "all")
+
+    def test_engine_runtime_meta_reports_native_hf_evidence(self) -> None:
+        meta = _engine_runtime_meta(
+            {
+                "backend": "huggingface",
+                "native_core": {
+                    "enabled": True,
+                    "available": True,
+                    "required": True,
+                    "controls_real_hf_kv": True,
+                },
+                "sessions": [
+                    {
+                        "native_core_active": True,
+                        "native_compaction_events": 2,
+                        "native_tokens_dropped": 64,
+                    },
+                    {
+                        "native_core_active": False,
+                        "native_compaction_events": 0,
+                        "native_tokens_dropped": 0,
+                        "native_last_error": "bridge disabled",
+                    },
+                ],
+            }
+        )
+        self.assertTrue(meta["native_core_controls_real_kv"])
+        self.assertEqual(meta["native_active_sessions"], 1)
+        self.assertEqual(meta["native_compaction_events"], 2)
+        self.assertEqual(meta["native_tokens_dropped"], 64)
+        self.assertEqual(meta["native_session_errors"], ["bridge disabled"])
+
+    def test_engine_runtime_meta_reports_llama_server_native_gap(self) -> None:
+        meta = _engine_runtime_meta(
+            {
+                "backend": "llama_server",
+                "feature_coverage": {
+                    "native_cpp_policy_core_controls_real_kv": False,
+                    "llama_cpp_flash_attention": True,
+                },
+            }
+        )
+        self.assertFalse(meta["native_core_controls_real_kv"])
+        self.assertFalse(meta["native_core_available"])
+        self.assertTrue(meta["feature_coverage"]["llama_cpp_flash_attention"])
 
 
 if __name__ == "__main__":

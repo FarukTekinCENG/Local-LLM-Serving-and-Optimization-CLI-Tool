@@ -50,6 +50,11 @@ slimserve_session_handle_t* slimserve_session_create(
     size_t prompt_len);
 void slimserve_session_destroy(slimserve_session_handle_t* handle);
 void slimserve_session_append_token(slimserve_session_handle_t* handle);
+void slimserve_session_update_token_importance(
+    slimserve_session_handle_t* handle,
+    const double* scores,
+    size_t count,
+    double beta);
 slimserve_compaction_event_t slimserve_session_maybe_compact(slimserve_session_handle_t* handle);
 size_t slimserve_session_collect_active_indices(
     const slimserve_session_handle_t* handle,

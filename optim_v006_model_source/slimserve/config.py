@@ -100,6 +100,7 @@ class EngineConfig:
     kv_max_dead_ratio: float = 0.30
     kv_lambda_coef: float = 0.5     # dynamic threshold: mean - lambda*std
     kv_ema_beta: float = 0.9        # EMA decay for attention scores
+    kv_min_context_len: int = 1024  # minimum seq len before compaction may run
 
     # ── Layer Skipping ────────────────────────────────────────────────
     layer_skip_enabled: bool = True
@@ -143,6 +144,8 @@ class EngineConfig:
     native_core_enabled: bool = True
     native_core_required: bool = False
     native_core_library_path: str = ""
+    native_anchor_stride: int = 128
+    native_importance_from_attention: bool = False
 
     # ── Misc ──────────────────────────────────────────────────────────
     verbose: bool = False

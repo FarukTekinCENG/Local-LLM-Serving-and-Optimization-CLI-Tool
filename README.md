@@ -75,6 +75,24 @@ python3 -m model_engine native-benchmark \
   --max-new-tokens 128
 ```
 
+To force a short, compaction-focused native run during development:
+
+```bash
+python3 -m model_engine native-benchmark \
+  --model /path/to/huggingface-model \
+  --device cpu \
+  --runs 1 \
+  --context-window 512 \
+  --max-new-tokens 96 \
+  --prompt-repeat 16 \
+  --kv-min-context-len 128 \
+  --kv-compaction-interval 4 \
+  --kv-compaction-threshold 0.2 \
+  --kv-max-dead-ratio 0.3 \
+  --native-attention-scores \
+  --require-native-compaction
+```
+
 That matrix compares:
 
 - `hf-native-unoptimized`: direct `transformers` generation without engine policy
@@ -95,6 +113,12 @@ Scope: this benchmark needs a HuggingFace-format model plus `torch` and
 `transformers`. GGUF/LM Studio still runs through llama.cpp, so the native C++
 core cannot directly compact its real KV tensors until a llama.cpp adapter or
 backend patch exists.
+
+Important: the current Gemma 4 E4B test asset in this repo is GGUF
+(`gemma-4-E4B-it-Q4_K_M.gguf`). Use the Gemma benchmark matrix commands for
+that path. Do not use `native-benchmark` with a GGUF path or catalog alias;
+native C++ contribution testing needs a HuggingFace-format model directory or
+Hub id.
 
 ## Serve Recipes
 

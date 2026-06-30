@@ -299,11 +299,57 @@ def write_markdown_summary(path: Path, report: Dict[str, Any]) -> None:
             f"- Optimization preset: `{engine_meta.get('preset', '-')}`",
             f"- Runtime profile: `{engine_meta.get('runtime_profile', '-')}`",
         ]
+    environment = report.get("environment", {})
+    if environment:
+        gpu = environment.get("gpu", {})
+        packages = environment.get("packages", {})
+        package_bits = []
+        for name in ("torch", "transformers", "huggingface_hub", "llama-cpp-python"):
+            item = packages.get(name, {})
+            package_bits.append(
+                f"{name}={item.get('version') or 'missing'}"
+                if item.get("available")
+                else f"{name}=missing"
+            )
+        lines.extend(
+            [
+                "",
+                "## Environment Evidence",
+                "",
+                f"- Python: `{environment.get('python', {}).get('executable', '-')}`",
+                f"- Packages: `{', '.join(package_bits)}`",
+                f"- GPU probe: `{'ok' if gpu.get('ok') else 'unavailable'}`",
+            ]
+        )
     for row in report["summary"]:
         lines.append(
             f"| {row['runner']} | {row['role']} | {row.get('status', 'ok')} | {row['mean_tokens_per_sec']:.2f} | "
             f"{row['p95_latency_sec']:.3f} | {row['mean_completion_tokens']:.1f} |"
         )
+    runtime_rows = [
+        row
+        for row in report["summary"]
+        if row.get("role") == "engine" and row.get("runtime_backend")
+    ]
+    if runtime_rows:
+        lines.extend(
+            [
+                "",
+                "## Engine Runtime Evidence",
+                "",
+                "| Runner | Backend | Native available | Native controls real KV | Native active sessions | Native compactions | Native dropped tokens |",
+                "|---|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in runtime_rows:
+            lines.append(
+                f"| {row['runner']} | {row.get('runtime_backend', '-')} | "
+                f"`{row.get('native_core_available', False)}` | "
+                f"`{row.get('native_core_controls_real_kv', False)}` | "
+                f"{row.get('native_active_sessions', 0)} | "
+                f"{row.get('native_compaction_events', 0)} | "
+                f"{row.get('native_tokens_dropped', 0)} |"
+            )
     lines.extend(
         [
             "",

@@ -37,8 +37,10 @@ struct SessionState {
   std::size_t decode_steps = 0;
   std::int64_t absolute_position_cursor = 0;
   std::vector<std::int64_t> active_position_ids;
+  std::vector<double> token_importance;
   std::vector<std::uint8_t> protected_mask;
   std::vector<std::uint8_t> dead_mask;
+  std::vector<std::size_t> last_compaction_active_indices;
   std::vector<CompactionEvent> compactions;
 };
 
@@ -73,6 +75,7 @@ struct SchedulerTick {
 
 SessionState initialize_session(const EngineConfig& cfg, std::size_t session_id, std::size_t prompt_len);
 void append_token(SessionState& state);
+void update_token_importance(SessionState& state, const std::vector<double>& scores, double beta);
 std::vector<std::size_t> select_dead_candidates(const EngineConfig& cfg, const SessionState& state);
 bool should_compact(const EngineConfig& cfg, const SessionState& state);
 CompactionEvent apply_compaction(SessionState& state);

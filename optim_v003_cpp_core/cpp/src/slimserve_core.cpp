@@ -31,6 +31,7 @@ SessionState initialize_session(const EngineConfig& cfg, std::size_t session_id,
   state.seq_len = prompt_len;
   state.absolute_position_cursor = static_cast<std::int64_t>(prompt_len);
   state.active_position_ids.reserve(prompt_len);
+  state.token_importance.assign(prompt_len, 1.0);
   state.protected_mask.assign(prompt_len, 0);
   state.dead_mask.assign(prompt_len, 0);
 
@@ -47,12 +48,26 @@ SessionState initialize_session(const EngineConfig& cfg, std::size_t session_id,
 }
 
 void append_token(SessionState& state) {
+  state.last_compaction_active_indices.clear();
   state.active_position_ids.push_back(state.absolute_position_cursor);
+  state.token_importance.push_back(1.0);
   state.protected_mask.push_back(0);
   state.dead_mask.push_back(0);
   ++state.seq_len;
   ++state.decode_steps;
   ++state.absolute_position_cursor;
+}
+
+void update_token_importance(SessionState& state, const std::vector<double>& scores, double beta) {
+  if (state.token_importance.size() != state.seq_len) {
+    state.token_importance.assign(state.seq_len, 1.0);
+  }
+  const std::size_t count = std::min(state.seq_len, scores.size());
+  const double clamped_beta = std::clamp(beta, 0.0, 1.0);
+  for (std::size_t i = 0; i < count; ++i) {
+    state.token_importance[i] =
+        clamped_beta * state.token_importance[i] + (1.0 - clamped_beta) * scores[i];
+  }
 }
 
 std::vector<std::size_t> select_dead_candidates(const EngineConfig& cfg, const SessionState& state) {
@@ -86,6 +101,11 @@ std::vector<std::size_t> select_dead_candidates(const EngineConfig& cfg, const S
   }
 
   std::stable_sort(eligible.begin(), eligible.end(), [&](std::size_t a, std::size_t b) {
+    const double score_a = a < state.token_importance.size() ? state.token_importance[a] : 1.0;
+    const double score_b = b < state.token_importance.size() ? state.token_importance[b] : 1.0;
+    if (score_a != score_b) {
+      return score_a < score_b;
+    }
     return state.active_position_ids[a] < state.active_position_ids[b];
   });
 
@@ -102,19 +122,27 @@ bool should_compact(const EngineConfig& cfg, const SessionState& state) {
 CompactionEvent apply_compaction(SessionState& state) {
   const std::size_t old_len = state.seq_len;
   std::vector<std::int64_t> new_positions;
+  std::vector<double> new_importance;
   std::vector<std::uint8_t> new_protected;
+  std::vector<std::size_t> active_indices;
   new_positions.reserve(old_len);
+  new_importance.reserve(old_len);
   new_protected.reserve(old_len);
+  active_indices.reserve(old_len);
 
   for (std::size_t i = 0; i < old_len; ++i) {
     if (!state.dead_mask[i]) {
+      active_indices.push_back(i);
       new_positions.push_back(state.active_position_ids[i]);
+      new_importance.push_back(i < state.token_importance.size() ? state.token_importance[i] : 1.0);
       new_protected.push_back(state.protected_mask[i]);
     }
   }
 
   state.active_position_ids = std::move(new_positions);
+  state.token_importance = std::move(new_importance);
   state.protected_mask = std::move(new_protected);
+  state.last_compaction_active_indices = std::move(active_indices);
   state.dead_mask.assign(state.active_position_ids.size(), 0);
   state.seq_len = state.active_position_ids.size();
 

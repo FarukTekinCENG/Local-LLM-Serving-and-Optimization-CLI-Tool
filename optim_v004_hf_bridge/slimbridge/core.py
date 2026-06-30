@@ -97,6 +97,12 @@ def load_bridge(path: str | None = None):
     lib.slimserve_session_create.restype = ctypes.c_void_p
     lib.slimserve_session_destroy.argtypes = [ctypes.c_void_p]
     lib.slimserve_session_append_token.argtypes = [ctypes.c_void_p]
+    lib.slimserve_session_update_token_importance.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_size_t,
+        ctypes.c_double,
+    ]
     lib.slimserve_session_maybe_compact.argtypes = [ctypes.c_void_p]
     lib.slimserve_session_maybe_compact.restype = _CEvent
     lib.slimserve_session_collect_active_indices.argtypes = [
@@ -124,6 +130,12 @@ class BridgeSession:
 
     def append_token(self) -> None:
         self._lib.slimserve_session_append_token(self._handle)
+
+    def update_token_importance(self, scores: list[float], beta: float = 0.9) -> None:
+        if not scores:
+            return
+        buf = (ctypes.c_double * len(scores))(*[float(score) for score in scores])
+        self._lib.slimserve_session_update_token_importance(self._handle, buf, len(scores), float(beta))
 
     def maybe_compact(self) -> dict:
         event = self._lib.slimserve_session_maybe_compact(self._handle)

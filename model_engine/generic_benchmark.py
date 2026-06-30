@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
+import hashlib
+import importlib.metadata
+import importlib.util
 import json
 import os
+import platform
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -27,6 +32,13 @@ ensure_repo_imports()
 
 from slimserve import Engine, EngineConfig  # type: ignore
 from slimserve.adapters.gguf_adapter import resolve_gguf_path  # type: ignore
+
+
+_MODEL_HASH_SAMPLE_BYTES = 8 * 1024 * 1024
+
+
+def _has_accelerate() -> bool:
+    return importlib.util.find_spec("accelerate") is not None
 
 
 def load_spec(path: Path) -> Dict[str, Any]:
@@ -52,6 +64,95 @@ def _resolve_model_ref(spec: Dict[str, Any], value: str) -> str:
         key = value.split(".", 1)[1]
         return str(spec["models"][key])
     return value
+
+
+def _package_versions(names: List[str]) -> Dict[str, Dict[str, Any]]:
+    versions: Dict[str, Dict[str, Any]] = {}
+    for name in names:
+        try:
+            versions[name] = {"available": True, "version": importlib.metadata.version(name)}
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = {"available": False, "version": ""}
+    return versions
+
+
+def _nvidia_smi_probe() -> Dict[str, Any]:
+    proc = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,driver_version,memory.total,memory.free",
+            "--format=csv,noheader",
+        ],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "output": proc.stdout.strip()[-2000:],
+    }
+
+
+def _file_fingerprint(path: Path) -> Dict[str, Any]:
+    resolved = path.expanduser()
+    payload: Dict[str, Any] = {
+        "path": str(resolved),
+        "exists": resolved.exists(),
+    }
+    if not resolved.exists() or not resolved.is_file():
+        return payload
+    stat = resolved.stat()
+    payload.update(
+        {
+            "size_bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        }
+    )
+    digest = hashlib.sha1()
+    with resolved.open("rb") as handle:
+        first = handle.read(_MODEL_HASH_SAMPLE_BYTES)
+        digest.update(first)
+        if stat.st_size > _MODEL_HASH_SAMPLE_BYTES:
+            handle.seek(max(0, stat.st_size - _MODEL_HASH_SAMPLE_BYTES))
+            digest.update(handle.read(_MODEL_HASH_SAMPLE_BYTES))
+    payload["sample_sha1"] = digest.hexdigest()[:16]
+    payload["sample_bytes"] = min(stat.st_size, _MODEL_HASH_SAMPLE_BYTES * 2)
+    return payload
+
+
+def _model_fingerprints(spec: Dict[str, Any]) -> Dict[str, Any]:
+    fingerprints: Dict[str, Any] = {}
+    for key, value in spec.get("models", {}).items():
+        text = str(value)
+        path = Path(text).expanduser()
+        if path.exists():
+            fingerprints[key] = _file_fingerprint(path)
+        else:
+            fingerprints[key] = {"ref": text, "exists": False}
+    return fingerprints
+
+
+def _environment_meta(spec: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "python": {
+            "executable": sys.executable,
+            "version": sys.version,
+            "platform": platform.platform(),
+        },
+        "packages": _package_versions(
+            [
+                "torch",
+                "transformers",
+                "huggingface_hub",
+                "llama-cpp-python",
+                "numpy",
+            ]
+        ),
+        "gpu": _nvidia_smi_probe(),
+        "models": _model_fingerprints(spec),
+    }
 
 
 def _chat_request(api_base: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -443,6 +544,41 @@ def _one_engine_request(engine: Engine, prompt: str, generation: Dict[str, Any],
     }
 
 
+def _engine_runtime_meta(memory_stats: Dict[str, Any]) -> Dict[str, Any]:
+    native_core = memory_stats.get("native_core") or {}
+    sessions = memory_stats.get("sessions") or []
+    feature_coverage = memory_stats.get("feature_coverage") or {}
+    native_active_sessions = sum(1 for item in sessions if item.get("native_core_active"))
+    native_compactions = sum(int(item.get("native_compaction_events", 0)) for item in sessions)
+    native_tokens_dropped = sum(int(item.get("native_tokens_dropped", 0)) for item in sessions)
+    native_last_errors = sorted(
+        {
+            str(item.get("native_last_error", "")).strip()
+            for item in sessions
+            if str(item.get("native_last_error", "")).strip()
+        }
+    )
+    controls_real_kv = bool(
+        native_core.get(
+            "controls_real_hf_kv",
+            feature_coverage.get("native_cpp_policy_core_controls_real_kv", False),
+        )
+    )
+    return {
+        "runtime_backend": memory_stats.get("backend", ""),
+        "native_core_enabled": bool(native_core.get("enabled", False)),
+        "native_core_available": bool(native_core.get("available", False)),
+        "native_core_required": bool(native_core.get("required", False)),
+        "native_core_controls_real_kv": controls_real_kv,
+        "native_active_sessions": native_active_sessions,
+        "native_compaction_events": native_compactions,
+        "native_tokens_dropped": native_tokens_dropped,
+        "native_core_error": str(native_core.get("error", "")),
+        "native_session_errors": native_last_errors,
+        "feature_coverage": feature_coverage,
+    }
+
+
 def _run_engine_runner(
     spec: Dict[str, Any],
     runner: Dict[str, Any],
@@ -464,6 +600,8 @@ def _run_engine_runner(
     )
     samples = []
     rounds_data = []
+    runtime_stats: Dict[str, Any] = {}
+    runtime_meta: Dict[str, Any] = {}
     with Engine(_resolve_model_ref(spec, runner["model"]), config=cfg) as engine:
         engine.generate("Warm up in one short sentence.", max_new_tokens=16, temperature=0.1)
         for round_index in range(1, rounds + 1):
@@ -500,6 +638,8 @@ def _run_engine_runner(
                         **row,
                     }
                 )
+        runtime_stats = engine.memory_stats()
+        runtime_meta = _engine_runtime_meta(runtime_stats)
     return {
         "runner": runner["name"],
         "role": runner["role"],
@@ -509,6 +649,8 @@ def _run_engine_runner(
         "rounds": rounds,
         "rounds_data": rounds_data,
         "samples": samples,
+        "runtime_stats": runtime_stats,
+        "runtime_meta": runtime_meta,
         "status": "ok",
         **_runner_result_meta(runner),
     }
@@ -587,14 +729,16 @@ def _run_hf_native_runner(
     tokenizer = AutoTokenizer.from_pretrained(model_ref, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    model = AutoModelForCausalLM.from_pretrained(
-        model_ref,
-        trust_remote_code=True,
-        torch_dtype=torch.float16 if device == "cuda" and torch.cuda.is_available() else torch.float32,
-        device_map="auto" if device == "cuda" and torch.cuda.is_available() else None,
-        low_cpu_mem_usage=True,
-    )
-    if device != "cuda" or not torch.cuda.is_available():
+    use_device_map = device == "cuda" and torch.cuda.is_available() and _has_accelerate()
+    model_kwargs = {
+        "trust_remote_code": True,
+        "torch_dtype": torch.float16 if device == "cuda" and torch.cuda.is_available() else torch.float32,
+    }
+    if use_device_map:
+        model_kwargs["device_map"] = "auto"
+        model_kwargs["low_cpu_mem_usage"] = True
+    model = AutoModelForCausalLM.from_pretrained(model_ref, **model_kwargs)
+    if not use_device_map:
         model.to(device)
     model.eval()
 
@@ -789,6 +933,7 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
 
     baseline_index: Dict[str, Dict[str, Any]] = {}
     for result in scenario_results:
+        runtime_meta = dict(result.get("runtime_meta", {}))
         if result.get("status") == "failed":
             summary = {
                 "runner": f"{result['scenario']}:{result['runner']}",
@@ -806,6 +951,7 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
                 "comparison_label": result.get("comparison_label", result["runner"]),
                 "status": "failed",
                 "error": result.get("error", ""),
+                **runtime_meta,
             }
         else:
             aggregate_values = [row["aggregate_tokens_per_sec"] for row in result["rounds_data"]]
@@ -827,6 +973,7 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
                 "comparison_label": result.get("comparison_label", result["runner"]),
                 "status": result.get("status", "ok"),
                 "error": "",
+                **runtime_meta,
             }
         summary_rows.append(summary)
         if result["role"] == "baseline":
@@ -843,6 +990,8 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
         "spec_path": str(spec_path),
         "summary": summary_rows,
         "comparisons": comparisons,
+        "results": scenario_results,
+        "environment": _environment_meta(spec),
         "scenarios": spec["scenarios"],
         "runners": spec["runners"],
     }
@@ -868,6 +1017,15 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
             "comparison_label",
             "status",
             "error",
+            "runtime_backend",
+            "native_core_enabled",
+            "native_core_available",
+            "native_core_required",
+            "native_core_controls_real_kv",
+            "native_active_sessions",
+            "native_compaction_events",
+            "native_tokens_dropped",
+            "native_core_error",
         ],
     )
     write_markdown_summary(run_dir / "summary.md", report)
