@@ -1,0 +1,20 @@
+{
+  "models": [
+    {
+      "name": "gemma-4-e4b-text-only",
+      "aliases": [
+        "gemma-4-e4b",
+        "gemma-4-E4B-it-Q4_K_M"
+      ],
+      "backend": "llama_server",
+      "hf_repo": "lmstudio-community/gemma-4-E4B-it-GGUF",
+      "hf_file": "gemma-4-E4B-it-Q4_K_M.gguf",
+      "default_runtime_profile": "llama-capacity-5x",
+      "default_context_length": 81920,
+      "local_paths": [
+        "~/.lmstudio/models/local/gemma-4-e4b-text-only/gemma-4-E4B-it-Q4_K_M.gguf",
+        "~/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf"
+      ]
+    }
+  ]
+}

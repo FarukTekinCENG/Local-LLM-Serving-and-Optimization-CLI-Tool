@@ -17,6 +17,37 @@ SlimServe engine and frozen optimisation work.
 - Parametric multi-backend benchmark:
   - `model-engine benchmark-matrix --spec config/benchmark_specs/lmstudio_gemma4_default.json`
 
+## Local OpenAI-compatible serving
+
+The product CLI can expose the direct CUDA backend with the same OpenAI-style
+surface used by LM Studio configs:
+
+```bash
+model-engine serve --model gemma-4-e4b-text-only
+```
+
+Default endpoint:
+
+```text
+http://127.0.0.1:18082/v1/
+```
+
+Generate a matching external-app config:
+
+```bash
+model-engine config --model gemma-4-e4b-text-only
+```
+
+Model weight files are not downloaded into this repository. Downloads use this
+generic cache order:
+
+1. `--cache-dir`, if explicitly provided
+2. `MODEL_ENGINE_MODEL_CACHE`
+3. `$XDG_CACHE_HOME/model-engine/models`
+4. `~/.cache/model-engine/models`
+
+The CLI rejects cache directories inside the project tree.
+
 The default Gemma/LM Studio matrix is intentionally not a single short q8 smoke
 test. It preserves the validated optimisation profiles from v010:
 `single-q4`, `throughput-q8-p4`, and `unified-q4-p6`.

@@ -3,11 +3,21 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .bootstrap import ROOT, ensure_repo_imports
 from .generic_benchmark import run_spec as run_generic_benchmark
+from .model_registry import (
+    default_context_length_for,
+    default_runtime_profile_for,
+    install_hf_gguf,
+    lookup_model_spec,
+    make_openai_config,
+    resolve_model,
+)
 from .presets import load_presets, optimization_inventory
 from .reporting import (
     make_vega_lite_specs,
@@ -49,6 +59,45 @@ def build_parser() -> argparse.ArgumentParser:
     generate_parser.add_argument("--temperature", type=float, default=0.2)
     generate_parser.add_argument("--top-p", type=float, default=0.9)
     generate_parser.add_argument("--memory-stats", action="store_true")
+
+    install_parser = sub.add_parser("install", help="Resolve/download an installable GGUF model")
+    install_parser.add_argument("--model", required=True)
+    install_parser.add_argument("--hf-repo", help="Explicit Hugging Face GGUF repository")
+    install_parser.add_argument("--hf-file", help="GGUF filename inside --hf-repo")
+    install_parser.add_argument("--cache-dir", type=Path, help="Model cache root outside this repo")
+
+    serve_parser = sub.add_parser(
+        "serve",
+        help="Start an OpenAI-compatible local /v1 endpoint backed by the engine",
+    )
+    add_shared_engine_args(serve_parser)
+    serve_parser.add_argument("--host", default="127.0.0.1")
+    serve_parser.add_argument("--port", type=int, default=18082)
+    serve_parser.add_argument("--model-id", help="Public OpenAI model id/alias")
+    serve_parser.add_argument("--api-key", default="", help="Optional llama-server API key gate")
+    serve_parser.add_argument("--context-length", type=int, help="Override runtime context length")
+    serve_parser.add_argument("--parallel", type=int, help="Override number of server slots")
+    serve_parser.add_argument("--cache-dir", type=Path, help="Model cache root outside this repo")
+    serve_parser.add_argument("--hf-repo", help="Explicit Hugging Face GGUF repository")
+    serve_parser.add_argument("--hf-file", help="GGUF filename inside --hf-repo")
+    serve_parser.add_argument(
+        "--install",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Download catalog/HF GGUF models when not already present",
+    )
+
+    config_parser = sub.add_parser(
+        "config",
+        help="Print a Continue/OpenAI-compatible config for the local endpoint",
+    )
+    config_parser.add_argument("--model", required=True)
+    config_parser.add_argument("--model-id", help="Public OpenAI model id/alias")
+    config_parser.add_argument("--host", default="127.0.0.1")
+    config_parser.add_argument("--port", type=int, default=18082)
+    config_parser.add_argument("--api-base", help="Full API base; defaults to http://host:port/v1/")
+    config_parser.add_argument("--api-key", default="local-direct")
+    config_parser.add_argument("--context-length", type=int)
 
     compare_parser = sub.add_parser(
         "compare",
@@ -150,11 +199,15 @@ def command_inspect(as_json: bool) -> int:
 
 
 def _engine_runner_from_args(args) -> EngineRunner:
+    return _engine_runner_from_model(args, args.model)
+
+
+def _engine_runner_from_model(args, model: str) -> EngineRunner:
     presets = load_presets()
     preset = presets[args.preset]
-    backend = resolve_backend(args.backend, args.model)
+    backend = resolve_backend(args.backend, model)
     runner = EngineRunner(
-        model=args.model,
+        model=model,
         backend=backend,
         preset=preset,
         mode=args.mode,
@@ -189,6 +242,123 @@ def command_generate(args) -> int:
             payload["memory_stats"] = engine.memory_stats()
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
+
+
+def _api_base(host: str, port: int) -> str:
+    return f"http://{host}:{port}/v1/"
+
+
+def _public_model_id(model: str, explicit: Optional[str] = None) -> str:
+    if explicit:
+        return explicit
+    spec = lookup_model_spec(model)
+    if spec is not None:
+        return spec.name
+    path = Path(model).expanduser()
+    if path.suffix == ".gguf":
+        return path.stem
+    return model
+
+
+def command_install(args) -> int:
+    if args.hf_repo:
+        if not args.hf_file:
+            raise ValueError("--hf-file is required with --hf-repo")
+        resolved = install_hf_gguf(args.hf_repo, args.hf_file, cache_dir=args.cache_dir)
+    else:
+        resolved = resolve_model(
+            args.model,
+            auto_install=True,
+            cache_dir=args.cache_dir,
+        )
+        if resolved.source == "raw":
+            raise KeyError(
+                f"Unknown installable model: {args.model}. "
+                "Use a catalog model or pass --hf-repo and --hf-file."
+            )
+    print(json.dumps(resolved.to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def command_config(args) -> int:
+    model_id = _public_model_id(args.model, args.model_id)
+    context_length = (
+        args.context_length
+        or default_context_length_for(args.model)
+        or 4096
+    )
+    api_base = args.api_base or _api_base(args.host, args.port)
+    print(
+        make_openai_config(
+            model_id=model_id,
+            api_base=api_base,
+            api_key=args.api_key,
+            context_length=context_length,
+        )
+    )
+    return 0
+
+
+def command_serve(args) -> int:
+    if args.runtime_profile is None:
+        args.runtime_profile = default_runtime_profile_for(args.model)
+
+    resolved = resolve_model(
+        args.model,
+        auto_install=args.install,
+        cache_dir=args.cache_dir,
+        hf_repo=args.hf_repo,
+        hf_file=args.hf_file,
+    )
+    runner = _engine_runner_from_model(args, resolved.model_path)
+    if runner.config.backend != "llama_server":
+        raise RuntimeError(
+            "OpenAI-compatible serve currently requires a GGUF/direct CUDA model. "
+            "Use a catalog model like gemma-4-e4b-text-only, a .gguf path, or --hf-repo/--hf-file."
+        )
+
+    model_id = args.model_id or resolved.model_id
+    runner.config.server_host = args.host
+    runner.config.server_port = args.port
+    runner.config.server_model_alias = model_id
+    runner.config.server_api_key = args.api_key
+    context_length = args.context_length or default_context_length_for(args.model)
+    if context_length:
+        runner.config.context_window = int(context_length)
+    if args.parallel:
+        runner.config.max_sessions = int(args.parallel)
+
+    ready = {
+        "status": "starting",
+        "api_base": _api_base(args.host, args.port),
+        "model": model_id,
+        "model_path": resolved.model_path,
+        "preset": args.preset,
+        "runtime_profile": runner.runtime_profile.name,
+        "context_length": runner.config.context_window,
+        "parallel": runner.config.max_sessions,
+    }
+    print(json.dumps(ready, indent=2, ensure_ascii=False), flush=True)
+
+    try:
+        with Engine(resolved.model_path, config=runner.config):
+            print(
+                json.dumps(
+                    {
+                        **ready,
+                        "status": "ready",
+                        "models_url": f"{_api_base(args.host, args.port)}models",
+                        "chat_completions_url": f"{_api_base(args.host, args.port)}chat/completions",
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            while True:
+                time.sleep(3600)
+    except KeyboardInterrupt:
+        return 0
 
 
 def _write_report(run_dir: Path, report: Dict[str, Any], sample_rows: List[Dict[str, Any]]) -> None:
@@ -284,15 +454,26 @@ def command_benchmark_matrix(args) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "inspect":
-        return command_inspect(args.json)
-    if args.command == "generate":
-        return command_generate(args)
-    if args.command == "compare":
-        return command_compare(args)
-    if args.command == "benchmark":
-        return command_benchmark(args)
-    if args.command == "benchmark-matrix":
-        return command_benchmark_matrix(args)
+    try:
+        if args.command == "inspect":
+            return command_inspect(args.json)
+        if args.command == "generate":
+            return command_generate(args)
+        if args.command == "install":
+            return command_install(args)
+        if args.command == "serve":
+            return command_serve(args)
+        if args.command == "config":
+            return command_config(args)
+        if args.command == "compare":
+            return command_compare(args)
+        if args.command == "benchmark":
+            return command_benchmark(args)
+        if args.command == "benchmark-matrix":
+            return command_benchmark_matrix(args)
+    except (FileNotFoundError, KeyError, RuntimeError, ValueError) as exc:
+        message = exc.args[0] if exc.args else str(exc)
+        print(f"model-engine: error: {message}", file=sys.stderr)
+        return 1
     parser.error(f"Unknown command: {args.command}")
     return 2

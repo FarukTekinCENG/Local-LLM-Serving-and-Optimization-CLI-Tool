@@ -81,6 +81,8 @@ class LlamaServerAdapter(BaseAdapter):
             "--no-ui",
             "--model",
             self._model_path,
+            "--alias",
+            self.config.server_model_alias or Path(self._model_path).stem,
             "--ctx-size",
             str(self.config.context_window),
             "--gpu-layers",
@@ -99,6 +101,8 @@ class LlamaServerAdapter(BaseAdapter):
             "--perf",
             "--slots",
         ]
+        if self.config.server_api_key:
+            args.extend(["--api-key", self.config.server_api_key])
 
         args.extend(["--fit", "on" if self.config.server_fit else "off"])
         if self.config.server_fit_target_mib > 0:
@@ -119,8 +123,7 @@ class LlamaServerAdapter(BaseAdapter):
         if self.config.server_slot_prompt_similarity >= 0:
             args.extend(["--slot-prompt-similarity", str(self.config.server_slot_prompt_similarity)])
 
-        if self.config.max_sessions > 1:
-            args.extend(["--parallel", str(min(self.config.max_sessions, 8))])
+        args.extend(["--parallel", str(max(1, min(self.config.max_sessions, 8)))])
         return args
 
     def unload(self) -> None:
@@ -183,6 +186,7 @@ class LlamaServerAdapter(BaseAdapter):
             "gpu_only": True,
             "server_path": str(self._server_path()),
             "model_path": self._model_path,
+            "model_alias": self.config.server_model_alias or Path(self._model_path).stem,
             "context_window": self.config.context_window,
             "kv_quantization": self.config.kv_quantization,
             "flash_attention": self.config.flash_attention,
@@ -237,7 +241,15 @@ class LlamaServerAdapter(BaseAdapter):
             raise RuntimeError(f"CUDA llama-server not found: {server}")
         if not vendor.exists():
             raise RuntimeError(f"CUDA vendor runtime path not found: {vendor}")
-        subprocess.run(["nvidia-smi"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(["nvidia-smi"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except FileNotFoundError as exc:
+            raise RuntimeError("nvidia-smi not found; CUDA GPU runtime is not available") from exc
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"nvidia-smi GPU check failed with exit code {exc.returncode}; "
+                "no CUDA-capable GPU is visible to this process"
+            ) from exc
         env = dict(os.environ)
         env["LD_LIBRARY_PATH"] = f"{vendor}:{server.parent}:{env.get('LD_LIBRARY_PATH', '')}"
         probe = subprocess.run(

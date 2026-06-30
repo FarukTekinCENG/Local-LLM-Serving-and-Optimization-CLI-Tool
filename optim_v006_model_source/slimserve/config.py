@@ -121,6 +121,8 @@ class EngineConfig:
     cuda_vendor_path: str = ""
     server_host: str = "127.0.0.1"
     server_port: int = 18161
+    server_model_alias: str = ""
+    server_api_key: str = ""
     server_batch_size: int = 2048
     server_ubatch_size: int = 512
     server_fit: bool = True
