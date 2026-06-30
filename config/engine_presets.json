@@ -15,6 +15,20 @@
       "notes": "Context, batching, cache reuse and kv precision planning."
     },
     {
+      "id": "v003",
+      "title": "Native C++ policy core",
+      "scope": "Engine metadata, scheduling and capacity estimation",
+      "runnable": true,
+      "notes": "Buildable C++ core used by the v004 bridge for session metadata and compaction decisions."
+    },
+    {
+      "id": "v004",
+      "title": "Native C++ bridge",
+      "scope": "HuggingFace live path when the bridge library is built",
+      "runnable": true,
+      "notes": "Optional ctypes bridge; use model-engine native-smoke to build and validate it."
+    },
+    {
       "id": "v005",
       "title": "Quality guard",
       "scope": "Validation",

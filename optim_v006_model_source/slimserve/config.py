@@ -137,6 +137,13 @@ class EngineConfig:
     server_threads_http: int = -1
     server_slot_prompt_similarity: float = 0.10
 
+    # Native C++ metadata/compaction core. This is active for HuggingFace
+    # sessions when the v004 bridge library is built; GGUF/llama-server cannot
+    # expose real KV tensors without a deeper llama.cpp backend patch.
+    native_core_enabled: bool = True
+    native_core_required: bool = False
+    native_core_library_path: str = ""
+
     # ── Misc ──────────────────────────────────────────────────────────
     verbose: bool = False
     seed: int = -1                   # -1 = random

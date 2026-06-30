@@ -109,6 +109,11 @@ def compare_summary(summary_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     baseline = next((row for row in summary_rows if row["role"] == "baseline"), None)
     if baseline is None:
         return []
+    baseline_kind = (
+        "unoptimized"
+        if baseline["runner"] in {"llama-server-baseline", "hf-native"}
+        else "external_provider"
+    )
     rows = []
     for row in summary_rows:
         if row["role"] != "engine":
@@ -116,6 +121,13 @@ def compare_summary(summary_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         rows.append(
             {
                 "runner": row["runner"],
+                "baseline_runner": baseline["runner"],
+                "baseline_kind": baseline_kind,
+                "comparison_type": (
+                    "total_gain_vs_unoptimized"
+                    if baseline_kind == "unoptimized"
+                    else "engine_vs_external_provider"
+                ),
                 "speedup_vs_baseline": row["mean_tokens_per_sec"]
                 / max(baseline["mean_tokens_per_sec"], 1e-9),
                 "latency_delta_vs_baseline_sec": row["p95_latency_sec"]

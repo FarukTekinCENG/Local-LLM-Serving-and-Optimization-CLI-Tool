@@ -14,10 +14,13 @@ HF AutoModelForCausalLM model.
 from __future__ import annotations
 
 import gc
+import hashlib
 import logging
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 
 logger = logging.getLogger("slimserve.hf_adapter")
@@ -62,6 +65,11 @@ class _SessionState:
     tokens_generated: int = 0
     tokens_dropped_total: int = 0
     created_at: float = field(default_factory=time.time)
+    native_bridge: Any = None
+    native_core_active: bool = False
+    native_compaction_events: int = 0
+    native_tokens_dropped_total: int = 0
+    native_last_error: str = ""
 
     def __post_init__(self):
         self.created_at = time.time()
@@ -106,6 +114,9 @@ class HFAdapter(BaseAdapter):
         # Lazy-import engine components (avoid circular imports)
         self._compaction_policy = None
         self._layer_skip_ctrl = None
+        self._native_bridge_cls = None
+        self._native_bridge_config_cls = None
+        self._native_core_error = ""
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -173,9 +184,17 @@ class HFAdapter(BaseAdapter):
         self._layer_skip_ctrl = LayerSkipController(
             num_layers=num_layers, config=self.config
         )
+        self._init_native_core()
 
     def unload(self) -> None:
         """Release GPU memory."""
+        for session in self._sessions.values():
+            bridge = getattr(session, "native_bridge", None)
+            if bridge is not None:
+                try:
+                    bridge.close()
+                except Exception:
+                    pass
         self._sessions.clear()
         if self.model is not None:
             del self.model
@@ -210,6 +229,7 @@ class HFAdapter(BaseAdapter):
         )
         input_ids: "torch.Tensor" = inputs["input_ids"].to(self.device)
         prompt_tokens = input_ids.shape[-1]
+        self._ensure_native_bridge(session, prompt_tokens)
 
         # Build position ids accounting for compacted cache
         position_offset = session.absolute_position
@@ -225,6 +245,12 @@ class HFAdapter(BaseAdapter):
 
         with torch.no_grad():
             for step in range(max_new_tokens):
+                input_len = int(input_ids.shape[-1])
+                native_input_already_registered = (
+                    step == 0
+                    and session.absolute_position == 0
+                    and session.native_bridge is not None
+                )
                 # --- Layer skip decisions (pre-step) ---
                 # (Skip hooks installed in the model forward via context manager
                 #  is complex; instead we record stats post-forward and skip
@@ -235,7 +261,7 @@ class HFAdapter(BaseAdapter):
                     "input_ids": input_ids,
                     "past_key_values": new_past,
                     "use_cache": True,
-                    "output_attentions": self.config.kv_compaction_enabled,
+                    "output_attentions": self.config.kv_compaction_enabled and session.native_bridge is None,
                 }
                 if position_offset > 0 or step > 0:
                     model_inputs["cache_position"] = cache_position
@@ -244,6 +270,8 @@ class HFAdapter(BaseAdapter):
 
                 logits = outputs.logits[:, -1, :]  # (1, vocab)
                 new_past = outputs.past_key_values
+                if session.native_bridge is not None and not native_input_already_registered:
+                    new_past = self._advance_native_core(session, new_past, input_len)
 
                 # --- Sample next token ---
                 next_token_id = self._sample(logits, temperature, top_p)
@@ -269,6 +297,7 @@ class HFAdapter(BaseAdapter):
                 # --- KV Compaction ---
                 if (
                     self.config.kv_compaction_enabled
+                    and session.native_bridge is None
                     and position_offset >= 1024
                     and step % self.config.kv_compaction_interval == 0
                     and position_offset > (
@@ -378,11 +407,22 @@ class HFAdapter(BaseAdapter):
                 "session_id": sid,
                 "absolute_position": s.absolute_position,
                 "compaction_events": s.compaction_events,
+                "native_compaction_events": s.native_compaction_events,
                 "tokens_generated": s.tokens_generated,
                 "active_kv_ratio": round(s.active_kv_ratio(), 4),
                 "tokens_dropped": s.tokens_dropped_total,
+                "native_tokens_dropped": s.native_tokens_dropped_total,
+                "native_core_active": s.native_core_active,
+                "native_last_error": s.native_last_error,
             })
         stats["sessions"] = session_stats
+        stats["native_core"] = {
+            "enabled": self.config.native_core_enabled,
+            "available": self._native_bridge_cls is not None,
+            "required": self.config.native_core_required,
+            "error": self._native_core_error,
+            "controls_real_hf_kv": self._native_bridge_cls is not None,
+        }
         return stats
 
     # ------------------------------------------------------------------
@@ -395,6 +435,12 @@ class HFAdapter(BaseAdapter):
                 # Evict oldest session
                 oldest = min(self._sessions, key=lambda k: self._sessions[k].created_at)
                 logger.debug("Evicting session %s", oldest)
+                bridge = getattr(self._sessions[oldest], "native_bridge", None)
+                if bridge is not None:
+                    try:
+                        bridge.close()
+                    except Exception:
+                        pass
                 del self._sessions[oldest]
             self._sessions[session_id] = _SessionState(session_id=session_id)
         return self._sessions[session_id]
@@ -444,6 +490,139 @@ class HFAdapter(BaseAdapter):
         except Exception:
             pass  # Don't crash on attention shape issues
 
+    def _init_native_core(self) -> None:
+        if not getattr(self.config, "native_core_enabled", True):
+            return
+        bridge_root = Path(__file__).resolve().parents[3] / "optim_v004_hf_bridge"
+        if str(bridge_root) not in sys.path:
+            sys.path.insert(0, str(bridge_root))
+        try:
+            from slimbridge.hf_adapter import HFBridgeConfig, HFSessionBridge
+        except Exception as exc:
+            self._native_core_error = str(exc)
+            if self.config.native_core_required:
+                raise RuntimeError(f"native C++ bridge is required but unavailable: {exc}") from exc
+            logger.info("Native C++ bridge unavailable; using Python HF policy: %s", exc)
+            return
+        self._native_bridge_config_cls = HFBridgeConfig
+        self._native_bridge_cls = HFSessionBridge
+
+    def _ensure_native_bridge(self, session: _SessionState, prompt_tokens: int) -> None:
+        if not self.config.kv_compaction_enabled or self._native_bridge_cls is None:
+            return
+        if session.native_bridge is not None:
+            return
+        try:
+            config = self._native_bridge_config(prompt_tokens)
+            session_hash = int(hashlib.sha1(session.session_id.encode("utf-8")).hexdigest()[:12], 16)
+            library_path = self.config.native_core_library_path or None
+            session.native_bridge = self._native_bridge_cls(
+                config,
+                session_hash,
+                int(prompt_tokens),
+                library_path,
+            )
+            session.native_core_active = True
+        except Exception as exc:
+            session.native_last_error = str(exc)
+            self._native_core_error = str(exc)
+            if self.config.native_core_required:
+                raise RuntimeError(f"native C++ bridge is required but failed: {exc}") from exc
+            logger.info("Native C++ bridge disabled for session %s: %s", session.session_id, exc)
+
+    def _native_bridge_config(self, prompt_tokens: int):
+        model_config = getattr(self.model, "config", None)
+        num_layers = int(getattr(model_config, "num_hidden_layers", 32))
+        attn_heads = int(getattr(model_config, "num_attention_heads", 8))
+        kv_heads = int(getattr(model_config, "num_key_value_heads", attn_heads))
+        hidden_size = int(getattr(model_config, "hidden_size", attn_heads * 128))
+        head_dim = max(1, hidden_size // max(1, attn_heads))
+        min_context = max(
+            int(prompt_tokens),
+            min(
+                int(self.config.context_window),
+                max(1024, int(self.config.kv_prefix_protect + self.config.kv_recent_window + 128)),
+            ),
+        )
+        return self._native_bridge_config_cls(
+            min_context_len=min_context,
+            prefix_protect=int(self.config.kv_prefix_protect),
+            recent_window=int(self.config.kv_recent_window),
+            compaction_interval=max(1, int(self.config.kv_compaction_interval)),
+            compaction_threshold=float(self.config.kv_compaction_threshold),
+            max_dead_per_round=float(self.config.kv_max_dead_ratio),
+            max_total_dead=float(self.config.kv_max_dead_ratio),
+            num_layers=num_layers,
+            num_kv_heads=kv_heads,
+            head_dim=head_dim,
+            kv_bytes_per_scalar=2.0,
+        )
+
+    def _advance_native_core(self, session: _SessionState, past_key_values: Any, tokens_added: int):
+        if session.native_bridge is None:
+            return past_key_values
+        compacted = past_key_values
+        for _ in range(max(0, tokens_added)):
+            event = session.native_bridge.append_decode_token()
+            active_indices = session.native_bridge.maybe_collect_active_indices(event)
+            if not active_indices:
+                continue
+            cache_len = self._past_seq_len(compacted)
+            if cache_len != int(event["old_len"]):
+                session.native_last_error = (
+                    f"native compaction skipped: cache_len={cache_len}, event_old_len={event['old_len']}"
+                )
+                continue
+            compacted, dropped = self._slice_past_key_values(compacted, active_indices)
+            if dropped > 0:
+                session.native_compaction_events += 1
+                session.native_tokens_dropped_total += dropped
+                session.tokens_dropped_total += dropped
+                session.compaction_events += 1
+                session.attention_ema = None
+        return compacted
+
+    def _past_seq_len(self, past_key_values: Any) -> int:
+        if past_key_values is None:
+            return 0
+        if hasattr(past_key_values, "key_cache") and past_key_values.key_cache:
+            first = past_key_values.key_cache[0]
+            return int(first.shape[-2]) if first is not None else 0
+        if isinstance(past_key_values, tuple) and past_key_values:
+            first = past_key_values[0][0]
+            return int(first.shape[-2]) if first is not None else 0
+        return 0
+
+    def _slice_past_key_values(self, past_key_values: Any, active_indices: List[int]):
+        if past_key_values is None:
+            return past_key_values, 0
+        active_idx = torch.tensor(active_indices, dtype=torch.long)
+        old_len = self._past_seq_len(past_key_values)
+        if old_len <= len(active_idx):
+            return past_key_values, 0
+        try:
+            if hasattr(past_key_values, "key_cache"):
+                for layer_idx in range(len(past_key_values.key_cache)):
+                    k = past_key_values.key_cache[layer_idx]
+                    v = past_key_values.value_cache[layer_idx]
+                    if k is not None and k.shape[-2] >= len(active_idx):
+                        idx = active_idx.to(k.device)
+                        past_key_values.key_cache[layer_idx] = k[:, :, idx, :]
+                        past_key_values.value_cache[layer_idx] = v[:, :, idx, :]
+            else:
+                new_pkv = []
+                for k, v in past_key_values:
+                    if k is not None and k.shape[-2] >= len(active_idx):
+                        idx = active_idx.to(k.device)
+                        new_pkv.append((k[:, :, idx, :], v[:, :, idx, :]))
+                    else:
+                        new_pkv.append((k, v))
+                past_key_values = tuple(new_pkv)
+        except Exception as exc:
+            logger.debug("KV compaction slice failed: %s", exc)
+            return past_key_values, 0
+        return past_key_values, old_len - len(active_idx)
+
     def _apply_compaction(
         self,
         past_key_values: Any,
@@ -473,36 +652,15 @@ class HFAdapter(BaseAdapter):
         if not plan.should_compact or len(plan.dropped_indices) == 0:
             return past_key_values, 0
 
-        active_idx = torch.tensor(plan.active_indices, dtype=torch.long)
-        n_dropped = len(plan.dropped_indices)
-
-        # Physically slice KV cache
-        try:
-            if hasattr(past_key_values, "key_cache"):
-                # DynamicCache (HF ≥ 4.40)
-                for layer_idx in range(len(past_key_values.key_cache)):
-                    k = past_key_values.key_cache[layer_idx]
-                    v = past_key_values.value_cache[layer_idx]
-                    if k is not None and k.shape[-2] > len(active_idx):
-                        # shape: (batch, heads, seq, head_dim)
-                        idx = active_idx.to(k.device)
-                        past_key_values.key_cache[layer_idx] = k[:, :, idx, :]
-                        past_key_values.value_cache[layer_idx] = v[:, :, idx, :]
-            else:
-                # Legacy tuple format
-                new_pkv = []
-                for k, v in past_key_values:
-                    if k is not None and k.shape[-2] > len(active_idx):
-                        idx = active_idx.to(k.device)
-                        new_pkv.append((k[:, :, idx, :], v[:, :, idx, :]))
-                    else:
-                        new_pkv.append((k, v))
-                past_key_values = tuple(new_pkv)
-        except Exception as e:
-            logger.debug("KV compaction slice failed: %s", e)
+        past_key_values, n_dropped = self._slice_past_key_values(
+            past_key_values,
+            plan.active_indices,
+        )
+        if n_dropped == 0:
             return past_key_values, 0
 
         # Update attention EMA to match active indices
+        active_idx = torch.tensor(plan.active_indices, dtype=torch.long)
         session.attention_ema = ema[active_idx.cpu()]
         logger.debug("Compacted %d tokens (kept %d)", n_dropped, len(active_idx))
         return past_key_values, n_dropped

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from model_engine.bootstrap import ROOT
 from model_engine.cli import main
-from model_engine.generic_benchmark import _runner_config_for_scenario
+from model_engine.generic_benchmark import _build_comparisons, _raw_llama_args, _runner_config_for_scenario
 from model_engine.model_registry import (
     default_model_cache_dir,
     install_hf_gguf,
@@ -71,6 +72,18 @@ class ProductSurfaceTests(unittest.TestCase):
                 main(["serve", "--help"])
         self.assertEqual(ctx.exception.code, 0)
 
+    def test_cli_help_surfaces_native_smoke(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                main(["native-smoke", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+
+    def test_cli_help_surfaces_native_benchmark(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                main(["native-benchmark", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+
     def test_config_prints_continue_compatible_openai_endpoint(self) -> None:
         out = io.StringIO()
         with redirect_stdout(out):
@@ -114,6 +127,139 @@ class ProductSurfaceTests(unittest.TestCase):
         config = _runner_config_for_scenario(runner, {"name": "single-q4"})
         self.assertEqual(config["kv_quantization"], "q4_0")
         self.assertEqual(config["server_cache_reuse"], 256)
+
+    def test_matrix_comparisons_keep_baseline_meaning_separate(self) -> None:
+        summary = [
+            {
+                "runner": "s:raw-unoptimized",
+                "runner_name": "raw-unoptimized",
+                "role": "baseline",
+                "scenario": "s",
+                "baseline_kind": "unoptimized",
+                "mean_tokens_per_sec": 10.0,
+                "p95_latency_sec": 10.0,
+            },
+            {
+                "runner": "s:raw-same-runtime",
+                "runner_name": "raw-same-runtime",
+                "role": "baseline",
+                "scenario": "s",
+                "baseline_kind": "same_hyperparams_provider",
+                "mean_tokens_per_sec": 20.0,
+                "p95_latency_sec": 6.0,
+            },
+            {
+                "runner": "s:engine",
+                "runner_name": "engine",
+                "role": "engine",
+                "scenario": "s",
+                "mean_tokens_per_sec": 30.0,
+                "p95_latency_sec": 4.0,
+            },
+        ]
+        comparisons = _build_comparisons(
+            summary,
+            [{"name": "s"}],
+            [{"name": "engine", "compare_to": ["raw-unoptimized", "raw-same-runtime"]}],
+        )
+        by_type = {row["comparison_type"]: row for row in comparisons}
+        self.assertAlmostEqual(by_type["same_scenario_gain_vs_unoptimized"]["speedup_vs_baseline"], 3.0)
+        self.assertAlmostEqual(
+            by_type["engine_gain_vs_same_provider_settings"]["speedup_vs_baseline"],
+            1.5,
+        )
+
+    def test_matrix_comparisons_can_use_original_cross_scenario_baseline(self) -> None:
+        summary = [
+            {
+                "runner": "single:raw-unoptimized",
+                "runner_name": "raw-unoptimized",
+                "role": "baseline",
+                "scenario": "single",
+                "baseline_kind": "unoptimized",
+                "mean_tokens_per_sec": 40.0,
+                "p95_latency_sec": 4.0,
+            },
+            {
+                "runner": "parallel:raw-unoptimized",
+                "runner_name": "raw-unoptimized",
+                "role": "baseline",
+                "scenario": "parallel",
+                "baseline_kind": "unoptimized",
+                "mean_tokens_per_sec": 60.0,
+                "p95_latency_sec": 8.0,
+            },
+            {
+                "runner": "parallel:engine",
+                "runner_name": "engine",
+                "role": "engine",
+                "scenario": "parallel",
+                "mean_tokens_per_sec": 80.0,
+                "p95_latency_sec": 7.0,
+            },
+        ]
+        comparisons = _build_comparisons(
+            summary,
+            [{"name": "single"}, {"name": "parallel"}],
+            [{"name": "engine", "compare_to": ["single:raw-unoptimized", "raw-unoptimized"]}],
+        )
+        by_type = {row["comparison_type"]: row for row in comparisons}
+        self.assertAlmostEqual(
+            by_type["full_potential_vs_original_unoptimized"]["speedup_vs_baseline"],
+            2.0,
+        )
+        self.assertAlmostEqual(
+            by_type["same_scenario_gain_vs_unoptimized"]["speedup_vs_baseline"],
+            80.0 / 60.0,
+        )
+
+    def test_matrix_comparison_marks_capacity_success_when_unoptimized_fails(self) -> None:
+        summary = [
+            {
+                "runner": "s:raw-unoptimized",
+                "runner_name": "raw-unoptimized",
+                "role": "baseline",
+                "scenario": "s",
+                "baseline_kind": "unoptimized",
+                "status": "failed",
+                "error": "cudaMalloc failed: out of memory",
+                "mean_tokens_per_sec": 0.0,
+                "p95_latency_sec": 0.0,
+            },
+            {
+                "runner": "s:engine",
+                "runner_name": "engine",
+                "role": "engine",
+                "scenario": "s",
+                "status": "ok",
+                "mean_tokens_per_sec": 30.0,
+                "p95_latency_sec": 4.0,
+            },
+        ]
+        comparisons = _build_comparisons(
+            summary,
+            [{"name": "s"}],
+            [{"name": "engine", "compare_to": ["raw-unoptimized"]}],
+        )
+        self.assertTrue(comparisons[0]["capacity_success"])
+        self.assertIsNone(comparisons[0]["speedup_vs_baseline"])
+
+    def test_engine_value_spec_has_required_baselines(self) -> None:
+        spec_path = ROOT / "config" / "benchmark_specs" / "lmstudio_gemma4_engine_value.json"
+        data = json.loads(spec_path.read_text(encoding="utf-8"))
+        kinds = {runner.get("baseline_kind") for runner in data["runners"] if runner["role"] == "baseline"}
+        self.assertIn("unoptimized", kinds)
+        self.assertIn("same_hyperparams_provider", kinds)
+        self.assertIn("external_lmstudio", kinds)
+
+    def test_raw_llama_args_can_disable_flash_attention(self) -> None:
+        cfg = EngineConfig(
+            model_path="/tmp/model.gguf",
+            backend="llama_server",
+            flash_attention=False,
+        )
+        args = _raw_llama_args(Path("/tmp/llama-server"), cfg, "/tmp/model.gguf")
+        self.assertEqual(args[args.index("--flash-attn") + 1], "off")
 
     def test_llama_server_adapter_keeps_gpu_only_launch_defaults(self) -> None:
         config = EngineConfig(

@@ -1,11 +1,42 @@
 # Optimization Results
 
+## Benchmark Interpretation Rule
+
+Engine value is reported against four baselines:
+
+1. `full_potential_vs_original_unoptimized`: optimized scenario versus the original single-slot unoptimized inference baseline.
+2. `same_scenario_gain_vs_unoptimized`: engine versus direct unoptimized inference in the same scenario.
+3. `engine_gain_vs_same_provider_settings`: engine versus the same provider
+   launched with the same runtime flags.
+4. `engine_vs_external_lmstudio`: engine versus LM Studio's OpenAI-compatible server.
+
+External LM Studio/Ollama/HF comparisons are still useful, but they are not the
+only success metric. A valid product benchmark should show both total gain and
+same-settings provider gain when the backend exposes a comparable launch path.
+
+For GGUF today, measured live gains come from the engine selecting and serving
+the best llama.cpp runtime stack: flash attention, KV quantization, continuous
+batching, prompt cache, context shift, unified KV and tuned batch/ubatch. The
+native C++ core is buildable and wired into the HF bridge path; it does not yet
+directly control llama.cpp/GGUF KV tensors.
+
+Native C++ live benchmarking is exposed through:
+
+```bash
+python3 -m model_engine native-benchmark --model /path/to/huggingface-model
+```
+
+This compares direct `transformers` generation, the engine HF Python policy,
+and the engine HF native C++ bridge. Optional OpenAI-compatible external
+baselines can be added for LM Studio/Ollama-style reference numbers, but those
+providers still do not execute the native C++ KV policy.
+
 | Version | Directory | Main change | Practical target | Verification | Result status |
 | --- | --- | --- | --- | --- | --- |
 | v001 | `optim_v001/` | RoPE-safe session-local KV-cache hard compaction engine, resident concurrency benchmark, C++ O(n) policy simulator | Lower KV footprint and higher long-context resident session capacity | `./optim_v001/scripts/run_smoke.sh` passes locally; real model benchmark requires PyTorch/Transformers/model download | Implemented, benchmark-ready |
 | v002 | `optim_v002_runtime_profiles/` | Runtime profile planner imported from measured LM Studio/GGUF optimization work: text-only mode, MMQ, q4/q8 KV profiles, flash attention, continuous batching, prompt-cache/context-shift intent | Stack engine-level KV compaction with proven backend/config optimizations for HF and future llama.cpp/GGUF paths | `python3 optim_v002_runtime_profiles/tests/smoke_stdlib.py` passes; planner emits llama.cpp args and HF config intent | Implemented, profile-ready |
 | v003 | `optim_v003_cpp_core/` | Native C++ engine core for session KV metadata, compaction policy, resident-capacity estimator, and round-robin scheduler simulation | Move the real engine logic out of Python so later HF/llama.cpp adapters call our core instead of owning the policy | `./optim_v003_cpp_core/tests/smoke.sh` passes locally | Implemented, core-ready |
-| v004 | `optim_v004_hf_bridge/` | Shared-library C API and Python `ctypes` bridge over the native core, plus a first HuggingFace session adapter surface | Let real backends call our engine core now instead of keeping policy trapped inside wrappers | `python3 optim_v004_hf_bridge/tests/smoke.py` passes locally | Implemented, bridge-ready |
+| v004 | `optim_v004_hf_bridge/` | Shared-library C API and Python `ctypes` bridge over the native core, plus a first HuggingFace session adapter surface | Let real backends call our engine core now instead of keeping policy trapped inside wrappers | `python3 optim_v004_hf_bridge/tests/smoke.py` and `python3 -m model_engine native-smoke --no-build` pass locally | Implemented, bridge-ready |
 | v005 | `optim_v005_quality_guard/` | Quality Guard: sliding perplexity calculation, exact-match factual QA dataset evaluation, quality loss ratio scoring | Identify hidden quality loss from KV compaction and skipping policies | `./optim_v005_quality_guard/tests/smoke.sh` passes locally | Implemented, validation-ready |
 | v006 | `optim_v006_model_source/` | Model Source Abstraction: auto-detection of model format, llama-cpp-python adapter, CUDA `llama-server` adapter, Ollama/LM Studio local cache path discovery | Unified Engine interface to run GGUF and HuggingFace models under a single api, with CPU fallback blocked for GPU-only tests | GPU-only `llama_server` benchmark: 2.003x single, 1.015x p4/q8, 0.941x p6/q4 vs recorded LM Studio refs | Implemented, multi-source ready |
 | v007 | `optim_v007_flash_kv/` | Hardware Acceleration: Flash Attention 2, llama.cpp flash_attn, q4/q8 KV cache quantization configurations | Boost generation tokens/sec and reduce active VRAM cache footprint | `./optim_v007_flash_kv/tests/smoke.sh` passes locally | Implemented, optimized-ready |
@@ -13,6 +44,35 @@
 | v009 | `optim_v009_kv_offload/` | Two-tier KV cache: GPU VRAM (FP16 hot tokens) + CPU RAM (INT8/INT4 cold blocks); pressure-aware eviction and prefetch controller; `estimate_max_context()` capacity formula | Extend effective context and model capacity beyond physical VRAM — enables running 70B-class models on limited hardware by cascading compaction → quantisation → CPU offload | `bash optim_v009_kv_offload/tests/smoke.sh` passes locally | Implemented, offload-ready |
 | v010 | `optim_v010_gpu_benchmark/` | Repeatable GPU-only benchmark harness over the Engine API and CUDA `llama-server` backend | Validate real GGUF throughput against LM Studio references using the same engine surface users call | `PYTHONPATH=optim_v006_model_source ./venv/bin/python optim_v010_gpu_benchmark/run_all.py` | Implemented, benchmark-ready |
 | v011 | `optim_v011_product_surface/` | Root `model-engine` CLI, file-based optimisation presets, file-based benchmark suites, auto-report generation under `tests/runNNN/`, HTML dashboard + Vega-Lite specs | Make the repo directly usable for running HF / GGUF / LM Studio / Ollama sources and proving engine value with baseline-vs-engine comparisons | `python3 -m unittest tests/test_product_surface.py`; `python3 -m model_engine inspect --json`; CLI `--help` smoke passes | Implemented, product-ready |
+
+---
+
+## Latest Engine-Value Matrix — 2026-06-30 19:16
+
+Report: `tests/run010/summary.md`
+
+This run used Gemma 4 E4B GGUF and the product benchmark matrix:
+
+```bash
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/lmstudio_gemma4_engine_value.json
+```
+
+| Scenario | Engine tok/s | Total potential vs original unoptimized | Same-scenario unoptimized | Same runtime flags | Live LM Studio |
+|---|---:|---:|---:|---:|---:|
+| single 4k p1 | `39.55` | `1.023x` | `1.023x` | `1.004x` | `1.149x` |
+| 16k p4 | `68.01` | `1.759x` | `1.071x` | `0.997x` | `1.164x` |
+| 24k p6 | `79.06` | `2.045x` | capacity pass | `1.000x` | `1.551x` |
+| 24k p6 no cache reuse | `77.62` | `2.007x` | capacity pass | `0.993x` | `1.457x` |
+
+Interpretation: the product now shows the intended ~2x total practical gain
+when moving from original unoptimized single-slot inference to tuned p6/24k
+serving. In same-scenario p6/24k tests, the unoptimized direct `llama-server`
+baseline fails with CUDA OOM while the engine path completes, so this is a
+capacity win rather than a speedup ratio. Against direct `llama-server` with
+the same runtime flags, the GGUF path is approximately equal; that is expected
+because this live path is using llama.cpp features rather than direct native
+C++ KV compaction.
 
 ---
 

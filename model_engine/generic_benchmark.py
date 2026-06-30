@@ -3,8 +3,10 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import json
+import os
 import statistics
 import subprocess
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -24,6 +26,7 @@ from .reporting import (
 ensure_repo_imports()
 
 from slimserve import Engine, EngineConfig  # type: ignore
+from slimserve.adapters.gguf_adapter import resolve_gguf_path  # type: ignore
 
 
 def load_spec(path: Path) -> Dict[str, Any]:
@@ -72,6 +75,160 @@ def _wait_for_http(url: str, timeout_sec: int = 60) -> None:
             last_error = exc
             time.sleep(1)
     raise RuntimeError(f"Timed out waiting for {url}: {last_error}")
+
+
+def _server_path(runner: Dict[str, Any]) -> Path:
+    raw = runner.get("llama_server_path") or runner.get("server_path")
+    if raw:
+        return Path(str(raw)).expanduser()
+    return Path.home() / ".lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server"
+
+
+def _vendor_path(runner: Dict[str, Any]) -> Path:
+    raw = runner.get("cuda_vendor_path") or runner.get("vendor_path")
+    if raw:
+        return Path(str(raw)).expanduser()
+    return Path.home() / ".lmstudio/extensions/backends/vendor/linux-llama-cuda12-vendor-v1"
+
+
+def _raw_llama_args(server: Path, cfg: EngineConfig, model_path: str) -> List[str]:
+    batch_size = max(1, int(cfg.server_batch_size))
+    ubatch_size = max(1, int(cfg.server_ubatch_size))
+    gpu_layers = "all" if int(getattr(cfg, "n_gpu_layers", -1)) < 0 else str(cfg.n_gpu_layers)
+    args = [
+        str(server),
+        "--host",
+        cfg.server_host,
+        "--port",
+        str(cfg.server_port),
+        "--no-ui",
+        "--model",
+        model_path,
+        "--alias",
+        cfg.server_model_alias or Path(model_path).stem,
+        "--ctx-size",
+        str(cfg.context_window),
+        "--gpu-layers",
+        gpu_layers,
+        "--batch-size",
+        str(min(batch_size, cfg.context_window)),
+        "--ubatch-size",
+        str(min(ubatch_size, cfg.context_window)),
+        "--flash-attn",
+        "on" if cfg.flash_attention else "off",
+        "--cache-type-k",
+        cfg.kv_quantization,
+        "--cache-type-v",
+        cfg.kv_quantization,
+        "--cont-batching",
+        "--perf",
+        "--slots",
+        "--fit",
+        "on" if cfg.server_fit else "off",
+    ]
+    if cfg.server_fit_target_mib > 0:
+        args.extend(["--fit-target", str(cfg.server_fit_target_mib)])
+    if cfg.server_fit_min_context > 0:
+        args.extend(["--fit-ctx", str(cfg.server_fit_min_context)])
+    args.append("--context-shift" if cfg.server_context_shift else "--no-context-shift")
+    args.append("--cache-prompt" if cfg.server_cache_prompt else "--no-cache-prompt")
+    if cfg.server_cache_reuse > 0:
+        args.extend(["--cache-reuse", str(cfg.server_cache_reuse)])
+    if cfg.server_cache_ram_mib != 0:
+        args.extend(["--cache-ram", str(cfg.server_cache_ram_mib)])
+    args.append("--kv-unified" if cfg.server_kv_unified else "--no-kv-unified")
+    args.append("--cache-idle-slots" if cfg.server_cache_idle_slots else "--no-cache-idle-slots")
+    if cfg.server_threads_http > 0:
+        args.extend(["--threads-http", str(cfg.server_threads_http)])
+    if cfg.server_slot_prompt_similarity >= 0:
+        args.extend(["--slot-prompt-similarity", str(cfg.server_slot_prompt_similarity)])
+    args.extend(["--parallel", str(max(1, min(cfg.max_sessions, 8)))])
+    return args
+
+
+class _ManagedRawLlamaServer:
+    def __init__(self, runner: Dict[str, Any], cfg: EngineConfig, model_path: str):
+        self.runner = runner
+        self.cfg = cfg
+        self.model_path = resolve_gguf_path(model_path)
+        self.server = _server_path(runner)
+        self.vendor = _vendor_path(runner)
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self._log_path: Optional[Path] = None
+        self._log_handle = None
+
+    def __enter__(self) -> "_ManagedRawLlamaServer":
+        if getattr(self.cfg, "require_gpu", True):
+            probe = subprocess.run(
+                ["nvidia-smi"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            if probe.returncode != 0:
+                raise RuntimeError(f"raw llama-server GPU check failed: {probe.stdout.strip()}")
+        env = dict(os.environ)
+        env["LD_LIBRARY_PATH"] = f"{self.vendor}:{self.server.parent}:{env.get('LD_LIBRARY_PATH', '')}"
+        env["GGML_CUDA_FORCE_MMQ"] = "1"
+        args = _raw_llama_args(self.server, self.cfg, self.model_path)
+        fd, log_name = tempfile.mkstemp(prefix="model-engine-raw-llama-", suffix=".log")
+        os.close(fd)
+        self._log_path = Path(log_name)
+        self._log_handle = self._log_path.open("w", encoding="utf-8")
+        self.proc = subprocess.Popen(
+            args,
+            env=env,
+            stdout=self._log_handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            self._wait_ready(timeout_sec=int(self.runner.get("startup_timeout_sec", 120)))
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        self.proc = None
+        if self._log_handle is not None:
+            self._log_handle.close()
+            self._log_handle = None
+
+    def _wait_ready(self, timeout_sec: int) -> None:
+        deadline = time.time() + timeout_sec
+        last_error = None
+        while time.time() < deadline:
+            if self.proc is not None and self.proc.poll() is not None:
+                raise RuntimeError(
+                    "raw llama-server baseline exited before becoming ready: "
+                    f"{self._read_log_tail()}"
+                )
+            try:
+                with urllib.request.urlopen(
+                    f"http://{self.cfg.server_host}:{self.cfg.server_port}/health",
+                    timeout=2,
+                ):
+                    return
+            except Exception as exc:
+                last_error = exc
+                time.sleep(0.5)
+        raise RuntimeError(
+            f"Timed out waiting for raw llama-server baseline: {last_error}; {self._read_log_tail()}"
+        )
+
+    def _read_log_tail(self) -> str:
+        if self._log_path is None or not self._log_path.exists():
+            return "no server log captured"
+        return self._log_path.read_text(encoding="utf-8", errors="replace")[-4000:].strip()
 
 
 def _ensure_lmstudio_ready(spec: Dict[str, Any], runner: Dict[str, Any], scenario: Dict[str, Any]) -> None:
@@ -140,6 +297,43 @@ def _runner_config_for_scenario(runner: Dict[str, Any], scenario: Dict[str, Any]
     config.update(runner.get("scenario_configs", {}).get(scenario["name"], {}))
     config.update(scenario.get("engine_config", {}))
     return config
+
+
+def _runner_result_meta(runner: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "baseline_kind": runner.get("baseline_kind", ""),
+        "comparison_label": runner.get("comparison_label", runner.get("name", "")),
+    }
+
+
+def _runner_allows_failure(runner: Dict[str, Any]) -> bool:
+    return bool(runner.get("allow_failure", runner.get("role") == "baseline"))
+
+
+def _failure_result(runner: Dict[str, Any], scenario: Dict[str, Any], exc: Exception) -> Dict[str, Any]:
+    return {
+        "runner": runner["name"],
+        "role": runner["role"],
+        "type": runner["type"],
+        "scenario": scenario["name"],
+        "parallel": int(scenario["parallel"]),
+        "rounds": 0,
+        "rounds_data": [],
+        "samples": [
+            {
+                "runner": runner["name"],
+                "role": runner["role"],
+                "scenario": scenario["name"],
+                "round": 0,
+                "request_index": 0,
+                "status": "failed",
+                "error": str(exc)[-2000:],
+            }
+        ],
+        "status": "failed",
+        "error": str(exc)[-4000:],
+        **_runner_result_meta(runner),
+    }
 
 
 def _one_openai_request(
@@ -227,6 +421,8 @@ def _run_openai_runner(
         "rounds": rounds,
         "rounds_data": rounds_data,
         "samples": samples,
+        "status": "ok",
+        **_runner_result_meta(runner),
     }
 
 
@@ -313,7 +509,244 @@ def _run_engine_runner(
         "rounds": rounds,
         "rounds_data": rounds_data,
         "samples": samples,
+        "status": "ok",
+        **_runner_result_meta(runner),
     }
+
+
+def _run_raw_llama_runner(
+    spec: Dict[str, Any],
+    runner: Dict[str, Any],
+    scenario: Dict[str, Any],
+) -> Dict[str, Any]:
+    model_path = _resolve_model_ref(spec, runner["model"])
+    config_patch = _runner_config_for_scenario(runner, scenario)
+    config_patch.setdefault("backend", "llama_server")
+    config_patch.setdefault("context_window", int(scenario["context_window"]))
+    config_patch.setdefault("max_sessions", int(scenario["parallel"]))
+    cfg = EngineConfig.from_dict({"model_path": model_path, **config_patch})
+    cfg.server_host = str(runner.get("host", cfg.server_host))
+    cfg.server_port = int(runner.get("port", cfg.server_port))
+    cfg.server_model_alias = str(runner.get("model_id", runner["name"]))
+    with _ManagedRawLlamaServer(runner, cfg, model_path):
+        api_runner = {
+            **runner,
+            "type": "openai_api",
+            "api_base": f"http://{cfg.server_host}:{cfg.server_port}/v1",
+            "model": cfg.server_model_alias,
+            "auto_start": False,
+        }
+        result = _run_openai_runner(spec, api_runner, scenario)
+    result["type"] = runner["type"]
+    result.update(_runner_result_meta(runner))
+    return result
+
+
+def _one_hf_native_request(model, tokenizer, device: str, prompt: str, generation: Dict[str, Any]) -> Dict[str, Any]:
+    import torch
+
+    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    temperature = float(generation["temperature"])
+    started = time.perf_counter()
+    with torch.no_grad():
+        output = model.generate(
+            **inputs,
+            max_new_tokens=int(generation["max_new_tokens"]),
+            do_sample=temperature > 0,
+            temperature=max(temperature, 1e-5),
+            top_p=float(generation["top_p"]),
+            pad_token_id=tokenizer.pad_token_id,
+        )
+    elapsed = time.perf_counter() - started
+    generated_ids = output[0][inputs["input_ids"].shape[-1] :]
+    text = tokenizer.decode(generated_ids, skip_special_tokens=True)
+    completion_tokens = int(generated_ids.shape[-1])
+    return {
+        "latency_sec": elapsed,
+        "tokens_per_sec": completion_tokens / max(elapsed, 1e-9),
+        "prompt_tokens": int(inputs["input_ids"].shape[-1]),
+        "completion_tokens": completion_tokens,
+        "output_preview": text[:160],
+    }
+
+
+def _run_hf_native_runner(
+    spec: Dict[str, Any],
+    runner: Dict[str, Any],
+    scenario: Dict[str, Any],
+) -> Dict[str, Any]:
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    generation = spec["generation"]
+    prompts = scenario.get("prompts") or spec["prompts"]
+    rounds = int(scenario.get("rounds", spec.get("rounds", 1)))
+    parallel = int(scenario["parallel"])
+    model_ref = _resolve_model_ref(spec, runner["model"])
+    device = str(runner.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
+    tokenizer = AutoTokenizer.from_pretrained(model_ref, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    model = AutoModelForCausalLM.from_pretrained(
+        model_ref,
+        trust_remote_code=True,
+        torch_dtype=torch.float16 if device == "cuda" and torch.cuda.is_available() else torch.float32,
+        device_map="auto" if device == "cuda" and torch.cuda.is_available() else None,
+        low_cpu_mem_usage=True,
+    )
+    if device != "cuda" or not torch.cuda.is_available():
+        model.to(device)
+    model.eval()
+
+    samples = []
+    rounds_data = []
+    for round_index in range(1, rounds + 1):
+        started = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+            futures = [
+                pool.submit(
+                    _one_hf_native_request,
+                    model,
+                    tokenizer,
+                    device,
+                    prompts[i % len(prompts)]["text"],
+                    generation,
+                )
+                for i in range(parallel)
+            ]
+            rows = [future.result() for future in futures]
+        wall = time.perf_counter() - started
+        total_tokens = sum(row["completion_tokens"] for row in rows)
+        rounds_data.append(
+            {
+                "aggregate_tokens_per_sec": total_tokens / max(wall, 1e-9),
+                "wall_sec": wall,
+                "rows": rows,
+            }
+        )
+        for idx, row in enumerate(rows, start=1):
+            samples.append(
+                {
+                    "runner": runner["name"],
+                    "role": runner["role"],
+                    "scenario": scenario["name"],
+                    "round": round_index,
+                    "request_index": idx,
+                    **row,
+                }
+            )
+    return {
+        "runner": runner["name"],
+        "role": runner["role"],
+        "type": runner["type"],
+        "scenario": scenario["name"],
+        "parallel": parallel,
+        "rounds": rounds,
+        "rounds_data": rounds_data,
+        "samples": samples,
+        "status": "ok",
+        **_runner_result_meta(runner),
+    }
+
+
+def _comparison_type(baseline_kind: str, same_scenario: bool) -> str:
+    if baseline_kind == "unoptimized" and not same_scenario:
+        return "full_potential_vs_original_unoptimized"
+    if baseline_kind == "unoptimized":
+        return "same_scenario_gain_vs_unoptimized"
+    if baseline_kind in {"same_hyperparams_provider", "same_settings_provider"}:
+        return "engine_gain_vs_same_provider_settings"
+    if baseline_kind:
+        return f"engine_vs_{baseline_kind}"
+    return "engine_vs_baseline"
+
+
+def _build_comparisons(
+    summary_rows: List[Dict[str, Any]],
+    scenarios: List[Dict[str, Any]],
+    runners: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    scenario_index = {scenario["name"]: scenario for scenario in scenarios}
+    runner_index = {runner["name"]: runner for runner in runners}
+    baselines_by_scenario: Dict[str, List[Dict[str, Any]]] = {}
+    baseline_index: Dict[str, Dict[str, Any]] = {}
+    for row in summary_rows:
+        if row["role"] == "baseline":
+            baselines_by_scenario.setdefault(row["scenario"], []).append(row)
+            baseline_index[row["runner"]] = row
+            baseline_index[f"{row['scenario']}:{row['runner_name']}"] = row
+
+    comparisons = []
+    for row in summary_rows:
+        if row["role"] != "engine":
+            continue
+        baselines = baselines_by_scenario.get(row["scenario"], [])
+        if not baselines:
+            continue
+        runner_meta = runner_index.get(row["runner_name"], {})
+        requested = runner_meta.get("compare_to")
+        if requested:
+            selected = []
+            seen = set()
+            for requested_name in requested:
+                if ":" in requested_name:
+                    candidate = baseline_index.get(requested_name)
+                    if candidate is not None and candidate["runner"] not in seen:
+                        selected.append(candidate)
+                        seen.add(candidate["runner"])
+                    continue
+                for baseline in baselines:
+                    if baseline["runner_name"] == requested_name or baseline["runner"] == requested_name:
+                        if baseline["runner"] not in seen:
+                            selected.append(baseline)
+                            seen.add(baseline["runner"])
+        else:
+            selected = baselines
+        if not selected:
+            selected = baselines
+
+        primary_baseline = next(
+            (baseline for baseline in baselines if baseline.get("baseline_kind") == "unoptimized"),
+            baselines[0],
+        )
+        reference = scenario_index.get(row["scenario"], {}).get("reference")
+        for baseline in selected:
+            baseline_kind = baseline.get("baseline_kind", "")
+            baseline_failed = baseline.get("status") == "failed"
+            runner_failed = row.get("status") == "failed"
+            same_scenario = baseline["scenario"] == row["scenario"]
+            if baseline_failed:
+                speedup = None
+                latency_delta = None
+            else:
+                speedup = row["mean_tokens_per_sec"] / max(baseline["mean_tokens_per_sec"], 1e-9)
+                latency_delta = row["p95_latency_sec"] - baseline["p95_latency_sec"]
+            comparison = {
+                "runner": row["runner"],
+                "baseline_runner": baseline["runner"],
+                "baseline_kind": baseline_kind,
+                "comparison_type": _comparison_type(baseline_kind, same_scenario),
+                "runner_status": row.get("status", "ok"),
+                "baseline_status": baseline.get("status", "ok"),
+                "baseline_error": baseline.get("error", ""),
+                "speedup_vs_baseline": speedup,
+                "latency_delta_vs_baseline_sec": latency_delta,
+                "capacity_success": baseline_failed and not runner_failed,
+            }
+            if reference and baseline is primary_baseline and not baseline_failed:
+                reference_tokens = float(reference["tokens_per_sec"])
+                ratio = row["mean_tokens_per_sec"] / max(reference_tokens, 1e-9)
+                comparison.update(
+                    {
+                        "reference_label": reference.get("label", "reference"),
+                        "reference_tokens_per_sec": reference_tokens,
+                        "ratio_vs_reference": ratio,
+                        "reference_min_ratio": float(reference.get("minimum_ratio", 1.0)),
+                        "reference_pass": ratio >= float(reference.get("minimum_ratio", 1.0)),
+                    }
+                )
+            comparisons.append(comparison)
+    return comparisons
 
 
 def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
@@ -326,75 +759,80 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
             if (
                 previous_runner
                 and previous_runner.get("type") == "lmstudio_api"
-                and runner.get("role") == "engine"
+                and runner.get("type") != "lmstudio_api"
             ):
                 _unload_lmstudio_model(spec, previous_runner)
                 time.sleep(2)
-            if runner["type"] in {"openai_api", "lmstudio_api"}:
-                result = _run_openai_runner(spec, runner, scenario)
-            elif runner["type"] == "engine":
-                result = _run_engine_runner(spec, runner, scenario)
-            else:
-                raise ValueError(f"Unsupported runner type: {runner['type']}")
+            try:
+                if runner["type"] in {"openai_api", "lmstudio_api"}:
+                    result = _run_openai_runner(spec, runner, scenario)
+                elif runner["type"] == "raw_llama_server":
+                    result = _run_raw_llama_runner(spec, runner, scenario)
+                elif runner["type"] == "hf_native":
+                    result = _run_hf_native_runner(spec, runner, scenario)
+                elif runner["type"] == "engine":
+                    result = _run_engine_runner(spec, runner, scenario)
+                else:
+                    raise ValueError(f"Unsupported runner type: {runner['type']}")
+            except Exception as exc:
+                if not _runner_allows_failure(runner):
+                    raise
+                result = _failure_result(runner, scenario, exc)
             scenario_results.append(result)
             sample_rows.extend(result["samples"])
             previous_runner = runner
 
     summary_rows = []
-    comparisons = []
     grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for result in scenario_results:
         grouped.setdefault((result["scenario"], result["runner"]), []).append(result)
 
     baseline_index: Dict[str, Dict[str, Any]] = {}
-    scenario_index = {scenario["name"]: scenario for scenario in spec["scenarios"]}
     for result in scenario_results:
-        aggregate_values = [row["aggregate_tokens_per_sec"] for row in result["rounds_data"]]
-        latency_values = [sample["latency_sec"] for sample in result["samples"]]
-        completion_values = [sample["completion_tokens"] for sample in result["samples"]]
-        summary = {
-            "runner": f"{result['scenario']}:{result['runner']}",
-            "role": result["role"],
-            "runs": result["rounds"],
-            "mean_tokens_per_sec": statistics.mean(aggregate_values),
-            "min_tokens_per_sec": min(aggregate_values),
-            "max_tokens_per_sec": max(aggregate_values),
-            "mean_latency_sec": statistics.mean(latency_values),
-            "p95_latency_sec": _percentile(latency_values, 0.95),
-            "mean_completion_tokens": statistics.mean(completion_values),
-            "scenario": result["scenario"],
-            "runner_name": result["runner"],
-        }
+        if result.get("status") == "failed":
+            summary = {
+                "runner": f"{result['scenario']}:{result['runner']}",
+                "role": result["role"],
+                "runs": 0,
+                "mean_tokens_per_sec": 0.0,
+                "min_tokens_per_sec": 0.0,
+                "max_tokens_per_sec": 0.0,
+                "mean_latency_sec": 0.0,
+                "p95_latency_sec": 0.0,
+                "mean_completion_tokens": 0.0,
+                "scenario": result["scenario"],
+                "runner_name": result["runner"],
+                "baseline_kind": result.get("baseline_kind", ""),
+                "comparison_label": result.get("comparison_label", result["runner"]),
+                "status": "failed",
+                "error": result.get("error", ""),
+            }
+        else:
+            aggregate_values = [row["aggregate_tokens_per_sec"] for row in result["rounds_data"]]
+            latency_values = [sample["latency_sec"] for sample in result["samples"]]
+            completion_values = [sample["completion_tokens"] for sample in result["samples"]]
+            summary = {
+                "runner": f"{result['scenario']}:{result['runner']}",
+                "role": result["role"],
+                "runs": result["rounds"],
+                "mean_tokens_per_sec": statistics.mean(aggregate_values),
+                "min_tokens_per_sec": min(aggregate_values),
+                "max_tokens_per_sec": max(aggregate_values),
+                "mean_latency_sec": statistics.mean(latency_values),
+                "p95_latency_sec": _percentile(latency_values, 0.95),
+                "mean_completion_tokens": statistics.mean(completion_values),
+                "scenario": result["scenario"],
+                "runner_name": result["runner"],
+                "baseline_kind": result.get("baseline_kind", ""),
+                "comparison_label": result.get("comparison_label", result["runner"]),
+                "status": result.get("status", "ok"),
+                "error": "",
+            }
         summary_rows.append(summary)
         if result["role"] == "baseline":
             baseline_index[result["scenario"]] = summary
 
-    for row in summary_rows:
-        if row["role"] != "engine":
-            continue
-        baseline = baseline_index.get(row["scenario"])
-        if baseline is None:
-            continue
-        comparisons.append(
-            {
-                "runner": row["runner"],
-                "speedup_vs_baseline": row["mean_tokens_per_sec"] / max(baseline["mean_tokens_per_sec"], 1e-9),
-                "latency_delta_vs_baseline_sec": row["p95_latency_sec"] - baseline["p95_latency_sec"],
-            }
-        )
-        reference = scenario_index.get(row["scenario"], {}).get("reference")
-        if reference:
-            reference_tokens = float(reference["tokens_per_sec"])
-            ratio = row["mean_tokens_per_sec"] / max(reference_tokens, 1e-9)
-            comparisons[-1].update(
-                {
-                    "reference_label": reference.get("label", "reference"),
-                    "reference_tokens_per_sec": reference_tokens,
-                    "ratio_vs_reference": ratio,
-                    "reference_min_ratio": float(reference.get("minimum_ratio", 1.0)),
-                    "reference_pass": ratio >= float(reference.get("minimum_ratio", 1.0)),
-                }
-            )
+    comparisons = _build_comparisons(summary_rows, spec["scenarios"], spec["runners"])
 
     run_dir = next_run_dir(output_root)
     report = {
@@ -426,6 +864,10 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
             "mean_completion_tokens",
             "scenario",
             "runner_name",
+            "baseline_kind",
+            "comparison_label",
+            "status",
+            "error",
         ],
     )
     write_markdown_summary(run_dir / "summary.md", report)

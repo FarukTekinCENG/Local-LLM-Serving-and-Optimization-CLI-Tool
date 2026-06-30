@@ -92,7 +92,7 @@ class LlamaServerAdapter(BaseAdapter):
             "--ubatch-size",
             str(min(ubatch_size, self.config.context_window)),
             "--flash-attn",
-            "on" if self.config.flash_attention else "auto",
+            "on" if self.config.flash_attention else "off",
             "--cache-type-k",
             self.config.kv_quantization,
             "--cache-type-v",

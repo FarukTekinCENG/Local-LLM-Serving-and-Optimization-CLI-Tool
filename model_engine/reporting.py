@@ -83,6 +83,17 @@ def make_vega_lite_specs(summary_rows: List[Dict[str, Any]]) -> Dict[str, Dict[s
     return {"throughput": throughput, "latency": latency}
 
 
+def _markdown_cell(value: Any) -> str:
+    return str(value).replace("|", "\\|").replace("\n", "<br>")
+
+
+def _format_failure_error(error: Any, max_lines: int = 12) -> str:
+    lines = str(error).splitlines() or [""]
+    if len(lines) > max_lines:
+        lines = [lines[0], "...", *lines[-(max_lines - 2) :]]
+    return "<br>".join(_markdown_cell(line) for line in lines)
+
+
 def write_dashboard(path: Path, report: Dict[str, Any]) -> None:
     payload = json.dumps(report, ensure_ascii=False)
     html = """<!doctype html>
@@ -184,8 +195,8 @@ def write_dashboard(path: Path, report: Dict[str, Any]) -> None:
     const baseline = summary.find((row) => row.role === 'baseline');
     const bestGain = comparisons.length ? Math.max(...comparisons.map((row) => row.speedup_vs_baseline || 0)) : 0;
     [
-      ['Engine mean tok/s', engine ? engine.mean_tokens_per_sec.toFixed(2) : '-'],
-      ['Baseline mean tok/s', baseline ? baseline.mean_tokens_per_sec.toFixed(2) : '-'],
+      ['Engine mean tok/s', engine ? Number(engine.mean_tokens_per_sec || 0).toFixed(2) : '-'],
+      ['Baseline mean tok/s', baseline ? Number(baseline.mean_tokens_per_sec || 0).toFixed(2) : '-'],
       ['Best speedup', bestGain ? bestGain.toFixed(2) + 'x' : '-'],
       ['Scenarios', String(summary.length)],
     ].forEach(([label, value]) => {{
@@ -243,13 +254,16 @@ def write_dashboard(path: Path, report: Dict[str, Any]) -> None:
       <tbody>
         ${summary.map((row) => {{
           const cmp = comparisons.find((item) => item.runner === row.runner);
+          const speedup = cmp && cmp.capacity_success
+            ? 'capacity pass'
+            : (cmp && cmp.speedup_vs_baseline ? Number(cmp.speedup_vs_baseline).toFixed(2) + 'x vs ' + (cmp.baseline_runner || 'baseline') : '-');
           return `<tr>
             <td>${{row.runner}}</td>
-            <td>${{row.role}}</td>
-            <td>${{row.mean_tokens_per_sec.toFixed(2)}}</td>
-            <td>${{row.p95_latency_sec.toFixed(3)}}s</td>
-            <td>${{row.mean_completion_tokens.toFixed(1)}}</td>
-            <td class="gain">${{cmp && cmp.speedup_vs_baseline ? cmp.speedup_vs_baseline.toFixed(2) + 'x' : '-'}}</td>
+            <td>${{row.status === 'failed' ? row.role + ' failed' : row.role}}</td>
+            <td>${{Number(row.mean_tokens_per_sec || 0).toFixed(2)}}</td>
+            <td>${{Number(row.p95_latency_sec || 0).toFixed(3)}}s</td>
+            <td>${{Number(row.mean_completion_tokens || 0).toFixed(1)}}</td>
+            <td class="gain">${{speedup}}</td>
           </tr>`;
         }}).join('')}
       </tbody>`;
@@ -277,8 +291,8 @@ def write_markdown_summary(path: Path, report: Dict[str, Any]) -> None:
         "",
         "## Summary",
         "",
-        "| Runner | Role | Mean tok/s | p95 latency (s) | Mean completion tokens |",
-        "|---|---|---:|---:|---:|",
+        "| Runner | Role | Status | Mean tok/s | p95 latency (s) | Mean completion tokens |",
+        "|---|---|---|---:|---:|---:|",
     ]
     if engine_meta:
         lines[5:5] = [
@@ -287,7 +301,7 @@ def write_markdown_summary(path: Path, report: Dict[str, Any]) -> None:
         ]
     for row in report["summary"]:
         lines.append(
-            f"| {row['runner']} | {row['role']} | {row['mean_tokens_per_sec']:.2f} | "
+            f"| {row['runner']} | {row['role']} | {row.get('status', 'ok')} | {row['mean_tokens_per_sec']:.2f} | "
             f"{row['p95_latency_sec']:.3f} | {row['mean_completion_tokens']:.1f} |"
         )
     lines.extend(
@@ -295,15 +309,39 @@ def write_markdown_summary(path: Path, report: Dict[str, Any]) -> None:
             "",
             "## Comparison",
             "",
-            "| Runner | Speedup vs baseline | Latency delta vs baseline |",
-            "|---|---:|---:|",
+            "| Runner | Baseline | Type | Result | Latency delta |",
+            "|---|---|---|---:|---:|",
         ]
     )
     for row in report["comparisons"]:
+        if row.get("capacity_success"):
+            result = "capacity pass (baseline failed)"
+            latency = "-"
+        elif row.get("speedup_vs_baseline") is None:
+            result = "-"
+            latency = "-"
+        else:
+            result = f"{row['speedup_vs_baseline']:.3f}x"
+            latency = f"{row['latency_delta_vs_baseline_sec']:.3f}s"
         lines.append(
-            f"| {row['runner']} | {row['speedup_vs_baseline']:.3f}x | "
-            f"{row['latency_delta_vs_baseline_sec']:.3f}s |"
+            f"| {row['runner']} | {row.get('baseline_runner', '-')} | "
+            f"{row.get('comparison_type', 'engine_vs_baseline')} | "
+            f"{result} | {latency} |"
         )
+    failed_rows = [row for row in report["summary"] if row.get("status") == "failed"]
+    if failed_rows:
+        lines.extend(
+            [
+                "",
+                "## Runner Failures",
+                "",
+                "| Runner | Error |",
+                "|---|---|",
+            ]
+        )
+        for row in failed_rows:
+            error = _format_failure_error(row.get("error", ""))
+            lines.append(f"| {row['runner']} | {error} |")
     reference_rows = [row for row in report["comparisons"] if "ratio_vs_reference" in row]
     if reference_rows:
         lines.extend(

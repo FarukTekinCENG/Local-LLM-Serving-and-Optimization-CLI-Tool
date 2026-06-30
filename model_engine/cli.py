@@ -3,7 +3,10 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -51,6 +54,45 @@ def build_parser() -> argparse.ArgumentParser:
 
     inspect_parser = sub.add_parser("inspect", help="List optimization layers and presets")
     inspect_parser.add_argument("--json", action="store_true")
+
+    native_parser = sub.add_parser("native-smoke", help="Build and smoke-test the native C++ bridge")
+    native_parser.add_argument(
+        "--no-build",
+        action="store_true",
+        help="Skip CMake build and only run the bridge probe/Python ctypes smoke",
+    )
+
+    native_benchmark_parser = sub.add_parser(
+        "native-benchmark",
+        help="Benchmark live HuggingFace inference with the native C++ bridge",
+    )
+    native_benchmark_parser.add_argument("--model", required=True, help="HF model id or local HF model directory")
+    native_benchmark_parser.add_argument("--runs", type=int, default=1)
+    native_benchmark_parser.add_argument("--parallel", type=int, default=1)
+    native_benchmark_parser.add_argument("--context-window", type=int, default=4096)
+    native_benchmark_parser.add_argument("--max-new-tokens", type=int, default=64)
+    native_benchmark_parser.add_argument("--temperature", type=float, default=0.0)
+    native_benchmark_parser.add_argument("--top-p", type=float, default=0.9)
+    native_benchmark_parser.add_argument(
+        "--prompt",
+        default="Write a compact technical note about local model inference optimization.",
+    )
+    native_benchmark_parser.add_argument(
+        "--prompt-repeat",
+        type=int,
+        default=1,
+        help="Repeat the prompt text to exercise longer prompt/KV paths",
+    )
+    native_benchmark_parser.add_argument("--device", choices=["auto", "cuda", "cpu", "mps"], default="auto")
+    native_benchmark_parser.add_argument("--output-root", default=str(ROOT / "tests"))
+    native_benchmark_parser.add_argument("--baseline-api-base", help="Optional OpenAI-compatible external baseline")
+    native_benchmark_parser.add_argument("--baseline-model-id", help="Model id for --baseline-api-base")
+    native_benchmark_parser.add_argument("--skip-native-smoke", action="store_true")
+    native_benchmark_parser.add_argument(
+        "--allow-native-fallback",
+        action="store_true",
+        help="Do not fail engine-native-cpp if the bridge library is unavailable",
+    )
 
     generate_parser = sub.add_parser("generate", help="Run a model through the engine")
     add_shared_engine_args(generate_parser)
@@ -195,6 +237,173 @@ def command_inspect(as_json: bool) -> int:
     print("\nCLI presets:")
     for item in payload["presets"]:
         print(f"- {item['name']}: {item['description']}")
+    return 0
+
+
+def command_native_smoke(args) -> int:
+    smoke = ROOT / "optim_v004_hf_bridge" / "tests" / "smoke.py"
+    cmd = [sys.executable, str(smoke)]
+    if args.no_build:
+        code = (
+            "from slimbridge.core import BridgeConfig, BridgeSession\n"
+            "with BridgeSession(BridgeConfig(min_context_len=1024), 1, 1024) as sess:\n"
+            "    sess.append_token()\n"
+            "    assert sess.summary()['absolute_position_cursor'] == 1025\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(ROOT / "optim_v004_hf_bridge"),
+            env={**os.environ, "PYTHONPATH": str(ROOT / "optim_v004_hf_bridge")},
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    else:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ROOT),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    print(
+        json.dumps(
+            {
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "output": proc.stdout[-4000:],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return proc.returncode
+
+
+def _native_benchmark_device(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def _native_benchmark_spec(args) -> Dict[str, Any]:
+    prompt = " ".join([args.prompt.strip()] * max(1, int(args.prompt_repeat)))
+    device = _native_benchmark_device(args.device)
+    runners: List[Dict[str, Any]] = [
+        {
+            "name": "hf-native-unoptimized",
+            "role": "baseline",
+            "baseline_kind": "unoptimized",
+            "comparison_label": "Transformers AutoModelForCausalLM.generate without engine policy",
+            "type": "hf_native",
+            "model": "$models.hf_model",
+            "device": device,
+            "allow_failure": False,
+        },
+        {
+            "name": "engine-python-policy",
+            "role": "baseline",
+            "baseline_kind": "same_hyperparams_provider",
+            "comparison_label": "Engine HF path with Python KV policy",
+            "type": "engine",
+            "model": "$models.hf_model",
+            "backend": "hf",
+            "allow_failure": False,
+            "config": {
+                "backend": "hf",
+                "device": device,
+                "context_window": int(args.context_window),
+                "max_sessions": int(args.parallel),
+                "native_core_enabled": False,
+                "native_core_required": False,
+                "flash_attention": False,
+                "kv_compaction_enabled": True,
+                "layer_skip_enabled": False,
+                "require_gpu": device == "cuda",
+            },
+        },
+    ]
+    if args.baseline_api_base and args.baseline_model_id:
+        runners.append(
+            {
+                "name": "external-openai-compatible",
+                "role": "baseline",
+                "baseline_kind": "external_provider",
+                "comparison_label": "External OpenAI-compatible baseline",
+                "type": "openai_api",
+                "api_base": args.baseline_api_base,
+                "model": args.baseline_model_id,
+                "allow_failure": True,
+            }
+        )
+    compare_to = ["hf-native-unoptimized", "engine-python-policy"]
+    if args.baseline_api_base and args.baseline_model_id:
+        compare_to.append("external-openai-compatible")
+    runners.append(
+        {
+            "name": "engine-native-cpp",
+            "role": "engine",
+            "type": "engine",
+            "model": "$models.hf_model",
+            "backend": "hf",
+            "compare_to": compare_to,
+            "config": {
+                "backend": "hf",
+                "device": device,
+                "context_window": int(args.context_window),
+                "max_sessions": int(args.parallel),
+                "native_core_enabled": True,
+                "native_core_required": not args.allow_native_fallback,
+                "flash_attention": False,
+                "kv_compaction_enabled": True,
+                "layer_skip_enabled": False,
+                "require_gpu": device == "cuda",
+            },
+        }
+    )
+    return {
+        "name": "native-hf-cpp-live-benchmark",
+        "models": {"hf_model": args.model},
+        "generation": {
+            "max_new_tokens": int(args.max_new_tokens),
+            "temperature": float(args.temperature),
+            "top_p": float(args.top_p),
+        },
+        "rounds": int(args.runs),
+        "prompts": [{"id": "native-hf", "text": prompt}],
+        "scenarios": [
+            {
+                "name": f"hf-native-p{int(args.parallel)}-ctx{int(args.context_window)}",
+                "parallel": int(args.parallel),
+                "context_window": int(args.context_window),
+            }
+        ],
+        "runners": runners,
+    }
+
+
+def command_native_benchmark(args) -> int:
+    if not args.skip_native_smoke:
+        smoke_result = command_native_smoke(argparse.Namespace(no_build=False))
+        if smoke_result != 0:
+            return smoke_result
+    spec = _native_benchmark_spec(args)
+    with tempfile.NamedTemporaryFile("w", suffix="-native-hf-benchmark.json", delete=False, encoding="utf-8") as handle:
+        json.dump(spec, handle, indent=2, ensure_ascii=False)
+        spec_path = Path(handle.name)
+    result = run_generic_benchmark(spec_path, Path(args.output_root))
+    print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -457,6 +666,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         if args.command == "inspect":
             return command_inspect(args.json)
+        if args.command == "native-smoke":
+            return command_native_smoke(args)
+        if args.command == "native-benchmark":
+            return command_native_benchmark(args)
         if args.command == "generate":
             return command_generate(args)
         if args.command == "install":
@@ -471,7 +684,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return command_benchmark(args)
         if args.command == "benchmark-matrix":
             return command_benchmark_matrix(args)
-    except (FileNotFoundError, KeyError, RuntimeError, ValueError) as exc:
+    except (FileNotFoundError, ImportError, KeyError, RuntimeError, ValueError) as exc:
         message = exc.args[0] if exc.args else str(exc)
         print(f"model-engine: error: {message}", file=sys.stderr)
         return 1

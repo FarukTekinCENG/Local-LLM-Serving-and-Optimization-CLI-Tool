@@ -1,0 +1,187 @@
+{
+  "name": "lmstudio-gemma4-engine-value",
+  "models": {
+    "lmstudio_model": "gemma-4-e4b-text-only",
+    "engine_model": "/home/terminal/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf"
+  },
+  "generation": {
+    "max_new_tokens": 128,
+    "temperature": 0.0,
+    "top_p": 0.9
+  },
+  "rounds": 2,
+  "prompts": [
+    {
+      "id": "privacy",
+      "text": "Write a compact note about why local models help privacy-sensitive workflows."
+    },
+    {
+      "id": "kv",
+      "text": "Explain how KV cache pressure shapes local inference throughput on small GPUs."
+    },
+    {
+      "id": "batching",
+      "text": "Describe why continuous batching helps when multiple short requests arrive together."
+    },
+    {
+      "id": "benchmark",
+      "text": "Summarize why repeatable benchmark harnesses are critical for model-engine development."
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "single-4096-p1",
+      "parallel": 1,
+      "context_window": 4096
+    },
+    {
+      "name": "parallel-16384-p4",
+      "parallel": 4,
+      "context_window": 16384
+    },
+    {
+      "name": "long-24576-p6",
+      "parallel": 6,
+      "context_window": 24576
+    },
+    {
+      "name": "max-throughput-24576-p6-no-cache-reuse",
+      "parallel": 6,
+      "context_window": 24576,
+      "reference": {
+        "label": "LM Studio unified_v002 best p6 q4 no-cache-reuse",
+        "tokens_per_sec": 82.196567,
+        "minimum_ratio": 0.95
+      }
+    }
+  ],
+  "runners": [
+    {
+      "name": "raw-unoptimized",
+      "role": "baseline",
+      "baseline_kind": "unoptimized",
+      "comparison_label": "Direct llama-server without runtime optimizations",
+      "type": "raw_llama_server",
+      "allow_failure": true,
+      "model": "$models.engine_model",
+      "port": 18771,
+      "startup_timeout_sec": 120,
+      "config": {
+        "require_gpu": true,
+        "flash_attention": false,
+        "kv_quantization": "f16",
+        "server_batch_size": 512,
+        "server_ubatch_size": 512,
+        "server_fit": false,
+        "server_fit_target_mib": 0,
+        "server_fit_min_context": 4096,
+        "server_context_shift": false,
+        "server_cache_prompt": false,
+        "server_cache_reuse": 0,
+        "server_cache_ram_mib": 0,
+        "server_kv_unified": false,
+        "server_cache_idle_slots": false,
+        "layer_skip_enabled": false
+      }
+    },
+    {
+      "name": "raw-same-runtime",
+      "role": "baseline",
+      "baseline_kind": "same_hyperparams_provider",
+      "comparison_label": "Direct llama-server with the same runtime flags as engine",
+      "type": "raw_llama_server",
+      "allow_failure": true,
+      "model": "$models.engine_model",
+      "port": 18772,
+      "startup_timeout_sec": 120,
+      "config": {
+        "require_gpu": true,
+        "flash_attention": true,
+        "server_batch_size": 2048,
+        "server_ubatch_size": 512,
+        "server_fit": true,
+        "server_fit_target_mib": 384,
+        "server_fit_min_context": 4096,
+        "server_context_shift": true,
+        "server_cache_prompt": true,
+        "server_cache_reuse": 256,
+        "server_cache_ram_mib": 8192,
+        "server_kv_unified": true,
+        "server_cache_idle_slots": true,
+        "layer_skip_enabled": false
+      },
+      "scenario_configs": {
+        "single-4096-p1": {
+          "kv_quantization": "q4_0"
+        },
+        "parallel-16384-p4": {
+          "kv_quantization": "q8_0"
+        },
+        "long-24576-p6": {
+          "kv_quantization": "q4_0"
+        },
+        "max-throughput-24576-p6-no-cache-reuse": {
+          "kv_quantization": "q4_0",
+          "server_cache_reuse": 0
+        }
+      }
+    },
+    {
+      "name": "lmstudio-current",
+      "role": "baseline",
+      "baseline_kind": "external_lmstudio",
+      "comparison_label": "LM Studio OpenAI-compatible local server",
+      "type": "lmstudio_api",
+      "allow_failure": true,
+      "api_base": "http://127.0.0.1:1234/v1",
+      "model": "$models.lmstudio_model",
+      "auto_start": true,
+      "startup_timeout_sec": 90,
+      "gpu_mode": "max"
+    },
+    {
+      "name": "engine",
+      "role": "engine",
+      "type": "engine",
+      "model": "$models.engine_model",
+      "backend": "llama_server",
+      "compare_to": [
+        "single-4096-p1:raw-unoptimized",
+        "raw-unoptimized",
+        "raw-same-runtime",
+        "lmstudio-current"
+      ],
+      "config": {
+        "require_gpu": true,
+        "flash_attention": true,
+        "server_batch_size": 2048,
+        "server_ubatch_size": 512,
+        "server_fit": true,
+        "server_fit_target_mib": 384,
+        "server_fit_min_context": 4096,
+        "server_context_shift": true,
+        "server_cache_prompt": true,
+        "server_cache_reuse": 256,
+        "server_cache_ram_mib": 8192,
+        "server_kv_unified": true,
+        "server_cache_idle_slots": true,
+        "layer_skip_enabled": false
+      },
+      "scenario_configs": {
+        "single-4096-p1": {
+          "kv_quantization": "q4_0"
+        },
+        "parallel-16384-p4": {
+          "kv_quantization": "q8_0"
+        },
+        "long-24576-p6": {
+          "kv_quantization": "q4_0"
+        },
+        "max-throughput-24576-p6-no-cache-reuse": {
+          "kv_quantization": "q4_0",
+          "server_cache_reuse": 0
+        }
+      }
+    }
+  ]
+}
