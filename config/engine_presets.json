@@ -1,0 +1,141 @@
+{
+  "optimization_inventory": [
+    {
+      "id": "v001",
+      "title": "KV compaction",
+      "scope": "HF runtime",
+      "runnable": true,
+      "notes": "Attention-mass compaction in the HuggingFace adapter."
+    },
+    {
+      "id": "v002",
+      "title": "Runtime profiles",
+      "scope": "HF + GGUF planning",
+      "runnable": true,
+      "notes": "Context, batching, cache reuse and kv precision planning."
+    },
+    {
+      "id": "v005",
+      "title": "Quality guard",
+      "scope": "Validation",
+      "runnable": true,
+      "notes": "Quality regression checks remain a separate validation step."
+    },
+    {
+      "id": "v007",
+      "title": "Flash attention + KV quantization",
+      "scope": "HF + GGUF runtime",
+      "runnable": true,
+      "notes": "Throughput-focused acceleration layer."
+    },
+    {
+      "id": "v009",
+      "title": "KV offload controller",
+      "scope": "Estimator / experimental integration",
+      "runnable": false,
+      "notes": "Capacity logic exists but is not yet wired into every live backend path."
+    }
+  ],
+  "presets": [
+    {
+      "name": "conservative",
+      "description": "Low-risk preset for correctness-sensitive tasks.",
+      "benchmark_tags": ["quality", "safer"],
+      "config_patch": {
+        "flash_attention": false,
+        "kv_compaction_enabled": true,
+        "kv_compaction_interval": 16,
+        "kv_recent_window": 512,
+        "kv_prefix_protect": 256,
+        "kv_max_dead_ratio": 0.2,
+        "kv_lambda_coef": 0.7,
+        "layer_skip_enabled": false
+      },
+      "backend_defaults": {
+        "hf": {
+          "backend": "hf",
+          "require_gpu": false
+        },
+        "llama_server": {
+          "backend": "llama_server",
+          "flash_attention": false
+        }
+      }
+    },
+    {
+      "name": "balanced",
+      "description": "Default practical preset for mixed workloads.",
+      "benchmark_tags": ["default", "balanced"],
+      "config_patch": {
+        "flash_attention": true,
+        "kv_compaction_enabled": true,
+        "layer_skip_enabled": true,
+        "kv_quantization": "q8_0"
+      },
+      "backend_defaults": {
+        "hf": {
+          "backend": "hf",
+          "require_gpu": false
+        },
+        "llama_server": {
+          "backend": "llama_server",
+          "require_gpu": true
+        }
+      }
+    },
+    {
+      "name": "throughput",
+      "description": "Aggressive serving preset for higher tok/s and concurrency.",
+      "benchmark_tags": ["throughput", "flash", "q4"],
+      "config_patch": {
+        "flash_attention": true,
+        "kv_compaction_enabled": true,
+        "kv_compaction_interval": 4,
+        "kv_recent_window": 128,
+        "kv_prefix_protect": 64,
+        "kv_max_dead_ratio": 0.4,
+        "kv_lambda_coef": 0.3,
+        "layer_skip_enabled": true,
+        "layer_skip_epsilon": 0.012,
+        "layer_skip_max_ratio": 0.25,
+        "kv_quantization": "q4_0"
+      },
+      "backend_defaults": {
+        "hf": {
+          "backend": "hf",
+          "require_gpu": false
+        },
+        "llama_server": {
+          "backend": "llama_server",
+          "require_gpu": true
+        }
+      }
+    },
+    {
+      "name": "capacity",
+      "description": "Long-context preset for resident capacity exploration.",
+      "benchmark_tags": ["capacity", "long-context"],
+      "config_patch": {
+        "flash_attention": true,
+        "kv_compaction_enabled": true,
+        "kv_compaction_interval": 8,
+        "kv_recent_window": 512,
+        "kv_prefix_protect": 256,
+        "kv_max_dead_ratio": 0.35,
+        "kv_lambda_coef": 0.4,
+        "layer_skip_enabled": true,
+        "kv_quantization": "q8_0"
+      },
+      "backend_defaults": {
+        "hf": {
+          "backend": "hf",
+          "require_gpu": false
+        },
+        "llama_server": {
+          "backend": "llama_server",
+          "require_gpu": true
+        }
+      }
+    }
+  ]
+}

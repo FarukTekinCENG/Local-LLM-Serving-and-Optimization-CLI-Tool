@@ -1,0 +1,109 @@
+{
+  "name": "lmstudio-gemma4-default-vs-engine",
+  "models": {
+    "lmstudio_model": "gemma-4-e4b-text-only",
+    "engine_model": "/home/terminal/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf"
+  },
+  "generation": {
+    "max_new_tokens": 128,
+    "temperature": 0.0,
+    "top_p": 0.9
+  },
+  "rounds": 1,
+  "prompts": [
+    {
+      "id": "privacy",
+      "text": "Write a compact note about why local models help privacy-sensitive workflows."
+    },
+    {
+      "id": "kv",
+      "text": "Explain how KV cache pressure shapes local inference throughput on small GPUs."
+    },
+    {
+      "id": "batching",
+      "text": "Describe why continuous batching helps when multiple short requests arrive together."
+    },
+    {
+      "id": "benchmark",
+      "text": "Summarize why repeatable benchmark harnesses are critical for model-engine development."
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "single-q4",
+      "parallel": 1,
+      "context_window": 4096,
+      "reference": {
+        "label": "LM Studio single text-only CUDA (v010)",
+        "tokens_per_sec": 19.57,
+        "minimum_ratio": 1.0
+      }
+    },
+    {
+      "name": "throughput-q8-p4",
+      "parallel": 4,
+      "context_window": 16384,
+      "reference": {
+        "label": "LM Studio throughput-best p4 q8 (v010)",
+        "tokens_per_sec": 70.60070400614474,
+        "minimum_ratio": 1.0
+      }
+    },
+    {
+      "name": "unified-q4-p6",
+      "parallel": 6,
+      "context_window": 24576,
+      "reference": {
+        "label": "LM Studio unified_v002 p6 q4 (v010)",
+        "tokens_per_sec": 82.196567,
+        "minimum_ratio": 0.9
+      }
+    }
+  ],
+  "runners": [
+    {
+      "name": "lmstudio",
+      "role": "baseline",
+      "type": "lmstudio_api",
+      "api_base": "http://127.0.0.1:1234/v1",
+      "model": "$models.lmstudio_model",
+      "auto_start": true,
+      "startup_timeout_sec": 90,
+      "gpu_mode": "max"
+    },
+    {
+      "name": "engine",
+      "role": "engine",
+      "type": "engine",
+      "model": "$models.engine_model",
+      "backend": "llama_server",
+      "config": {
+        "require_gpu": true,
+        "flash_attention": true,
+        "server_batch_size": 2048,
+        "server_ubatch_size": 512,
+        "server_fit": true,
+        "server_fit_target_mib": 384,
+        "server_fit_min_context": 4096,
+        "server_context_shift": true,
+        "server_cache_prompt": true,
+        "server_cache_reuse": 256,
+        "server_cache_ram_mib": 8192,
+        "server_kv_unified": true,
+        "server_cache_idle_slots": true,
+        "layer_skip_enabled": false
+      },
+      "scenario_configs": {
+        "single-q4": {
+          "kv_quantization": "q4_0"
+        },
+        "throughput-q8-p4": {
+          "kv_quantization": "q8_0"
+        },
+        "unified-q4-p6": {
+          "kv_quantization": "q4_0"
+        }
+      }
+    }
+  ]
+}

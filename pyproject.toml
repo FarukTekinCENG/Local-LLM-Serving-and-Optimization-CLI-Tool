@@ -1,0 +1,12 @@
+[project]
+name = "model-engine"
+version = "0.11.0"
+description = "Unified CLI and benchmark surface for the Model Engine project"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+model-engine = "model_engine.cli:main"
+
+[tool.setuptools]
+packages = ["model_engine"]

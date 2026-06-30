@@ -1,0 +1,29 @@
+{
+  "suites": [
+    {
+      "name": "default",
+      "description": "Short, repeatable mixed prompt suite for baseline vs engine comparison.",
+      "max_new_tokens": 128,
+      "temperature": 0.1,
+      "top_p": 0.9,
+      "baseline_context_window": 4096,
+      "baseline_batch_size": 512,
+      "baseline_ubatch_size": 512,
+      "baseline_kv_quantization": "f16",
+      "prompts": [
+        {
+          "id": "local-privacy",
+          "text": "Explain in one concise paragraph why local language models are useful for privacy-sensitive workflows."
+        },
+        {
+          "id": "kv-cache",
+          "text": "Describe how KV cache pressure changes long-context inference throughput and memory use."
+        },
+        {
+          "id": "api-design",
+          "text": "Write a compact technical note about why a unified CLI matters when comparing HuggingFace, LM Studio and Ollama model execution."
+        }
+      ]
+    }
+  ]
+}

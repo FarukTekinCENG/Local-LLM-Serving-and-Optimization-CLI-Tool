@@ -11,6 +11,8 @@
 | v007 | `optim_v007_flash_kv/` | Hardware Acceleration: Flash Attention 2, llama.cpp flash_attn, q4/q8 KV cache quantization configurations | Boost generation tokens/sec and reduce active VRAM cache footprint | `./optim_v007_flash_kv/tests/smoke.sh` passes locally | Implemented, optimized-ready |
 | v008 | `optim_v008_serving/` | Serving & Batching layer: FastAPI REST server, OpenAI-compatible Chat Completions endpoints, Docker orchestration | Concurrent serving, remote API accessibility, simple container deployment | `./optim_v008_serving/tests/smoke.sh` passes locally | Implemented, server-ready |
 | v009 | `optim_v009_kv_offload/` | Two-tier KV cache: GPU VRAM (FP16 hot tokens) + CPU RAM (INT8/INT4 cold blocks); pressure-aware eviction and prefetch controller; `estimate_max_context()` capacity formula | Extend effective context and model capacity beyond physical VRAM — enables running 70B-class models on limited hardware by cascading compaction → quantisation → CPU offload | `bash optim_v009_kv_offload/tests/smoke.sh` passes locally | Implemented, offload-ready |
+| v010 | `optim_v010_gpu_benchmark/` | Repeatable GPU-only benchmark harness over the Engine API and CUDA `llama-server` backend | Validate real GGUF throughput against LM Studio references using the same engine surface users call | `PYTHONPATH=optim_v006_model_source ./venv/bin/python optim_v010_gpu_benchmark/run_all.py` | Implemented, benchmark-ready |
+| v011 | `optim_v011_product_surface/` | Root `model-engine` CLI, file-based optimisation presets, file-based benchmark suites, auto-report generation under `tests/runNNN/`, HTML dashboard + Vega-Lite specs | Make the repo directly usable for running HF / GGUF / LM Studio / Ollama sources and proving engine value with baseline-vs-engine comparisons | `python3 -m unittest tests/test_product_surface.py`; `python3 -m model_engine inspect --json`; CLI `--help` smoke passes | Implemented, product-ready |
 
 ---
 
@@ -208,3 +210,29 @@ Key numbers from the capacity estimator (GTX 1650 Ti, 4 GiB, 1B-param model):
 
 RoPE position IDs are preserved across eviction/prefetch cycles. The controller
 is session-local and thread-safe per session.
+
+## v011 Summary
+
+v011 adds the missing product surface on top of the frozen optimisation work:
+
+- a single root CLI: `model-engine`
+- selectable optimisation presets: `conservative`, `balanced`, `throughput`, `capacity`
+- runtime-profile planning sourced from the existing v002 TSV matrix
+- baseline-vs-engine comparison flow with automatic artifact directories:
+  `tests/run001`, `tests/run002`, ...
+- export formats aimed at professional reporting:
+  JSON, NDJSON, CSV, Markdown, ECharts HTML dashboard, Vega-Lite specs
+
+Regression fix validation:
+
+- `python3 -m model_engine benchmark-matrix --spec config/benchmark_specs/lmstudio_gemma4_default.json`
+  produced `tests/run005`
+- `single-q4`: 39.79 tok/s, 1.282x vs live LM Studio baseline, 2.033x vs v010 reference
+- `throughput-q8-p4`: 72.88 tok/s, 1.261x vs live baseline, 1.032x vs v010 reference
+- `unified-q4-p6`: 84.70 tok/s, 1.661x vs live baseline, 1.030x vs v010 reference
+
+Important scope note: the CLI now makes multiple optimisation paths selectable,
+but it does not claim that every historical optimisation layer is live on every
+backend. In particular, v009 offload remains exposed as an inventory item and
+capacity concept rather than a fully wired default live runtime path across all
+sources.

@@ -30,6 +30,8 @@ Every successful step is frozen under `optim_vNNN/`. The root
 | `optim_v007` | Packed/varlen attention integration | Convert smaller active KV into latency/token-sec gain |
 | `optim_v008` | Continuous batching and prefix cache inside SlimServe serving layer | Serving throughput and multi-user capacity |
 | `optim_v009` | KV quantization/offload controller | Larger model/context capacity on constrained hardware |
+| `optim_v010` | Repeatable GPU-only benchmark harness | Validate engine throughput claims against real LM Studio reference numbers |
+| `optim_v011` | Product CLI + auto-benchmark surface | Make the engine directly runnable and comparable for HF, GGUF, LM Studio, and Ollama workflows |
 
 ## Engineering Rule
 

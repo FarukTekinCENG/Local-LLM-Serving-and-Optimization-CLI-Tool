@@ -52,16 +52,26 @@ class LlamaServerAdapter(BaseAdapter):
             args,
             env=env,
             stdout=subprocess.PIPE if self.config.verbose else subprocess.DEVNULL,
-            stderr=subprocess.PIPE if self.config.verbose else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if self.config.verbose else subprocess.DEVNULL,
             text=True,
         )
         if not self._wait_ready(timeout=120):
+            tail = ""
+            proc = self._proc
             self.unload()
+            if proc is not None and proc.stdout is not None:
+                try:
+                    tail = proc.stdout.read()[-4000:]
+                except Exception:
+                    tail = ""
+            if tail:
+                raise RuntimeError(f"CUDA llama-server did not become ready: {tail.strip()}")
             raise RuntimeError("CUDA llama-server did not become ready")
 
     def _build_server_args(self, server: Path) -> List[str]:
         batch_size = max(1, int(self.config.server_batch_size))
         ubatch_size = max(1, int(self.config.server_ubatch_size))
+        gpu_layers = "all" if int(getattr(self.config, "n_gpu_layers", -1)) < 0 else str(self.config.n_gpu_layers)
         args = [
             str(server),
             "--host",
@@ -74,7 +84,7 @@ class LlamaServerAdapter(BaseAdapter):
             "--ctx-size",
             str(self.config.context_window),
             "--gpu-layers",
-            "all",
+            gpu_layers,
             "--batch-size",
             str(min(batch_size, self.config.context_window)),
             "--ubatch-size",
@@ -144,9 +154,9 @@ class LlamaServerAdapter(BaseAdapter):
         out = self._post_json("/v1/chat/completions", payload, timeout=180)
         elapsed = time.perf_counter() - started
         usage = out.get("usage", {})
-        generated = int(usage.get("completion_tokens", 0))
-        prompt_tokens = int(usage.get("prompt_tokens", 0))
         text = out["choices"][0]["message"]["content"]
+        generated = int(usage.get("completion_tokens", len(text.split())))
+        prompt_tokens = int(usage.get("prompt_tokens", 0))
         return GenerateResult(
             text=text,
             tokens_generated=generated,

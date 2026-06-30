@@ -1,0 +1,62 @@
+{
+  "name": "lmstudio-gemma4-parity-vs-engine",
+  "models": {
+    "lmstudio_model": "gemma-4-e4b-text-only",
+    "engine_model": "/home/terminal/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf"
+  },
+  "generation": {
+    "max_new_tokens": 24,
+    "temperature": 0.0,
+    "top_p": 0.9
+  },
+  "rounds": 1,
+  "prompts": [
+    {
+      "id": "privacy",
+      "text": "Write one concise sentence about why local models are useful for privacy-sensitive workflows."
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "single-parity",
+      "parallel": 1,
+      "context_window": 4096
+    }
+  ],
+  "runners": [
+    {
+      "name": "lmstudio",
+      "role": "baseline",
+      "type": "lmstudio_api",
+      "api_base": "http://127.0.0.1:1234/v1",
+      "model": "$models.lmstudio_model",
+      "auto_start": true,
+      "startup_timeout_sec": 90,
+      "gpu_mode": "max"
+    },
+    {
+      "name": "engine",
+      "role": "engine",
+      "type": "engine",
+      "model": "$models.engine_model",
+      "backend": "llama_server",
+      "config": {
+        "require_gpu": true,
+        "flash_attention": false,
+        "kv_quantization": "f16",
+        "server_batch_size": 512,
+        "server_ubatch_size": 512,
+        "server_fit": true,
+        "server_fit_target_mib": 384,
+        "server_fit_min_context": 4096,
+        "server_context_shift": false,
+        "server_cache_prompt": false,
+        "server_cache_reuse": 0,
+        "server_cache_ram_mib": 0,
+        "server_kv_unified": false,
+        "server_cache_idle_slots": false,
+        "layer_skip_enabled": false
+      }
+    }
+  ]
+}
