@@ -13,6 +13,7 @@ import logging
 import json
 
 from slimserve import Engine, EngineConfig
+from slimserve.gguf_modes import GGUF_ENGINE_MODES, OPTIM_GGUF_CORE_PYTHON
 
 # Configure logging
 logging.basicConfig(
@@ -83,6 +84,13 @@ def main():
         help="Backend to use. For GPU-only GGUF tests prefer llama_server."
     )
     parser.add_argument(
+        "--gguf-engine-mode",
+        type=str,
+        default=OPTIM_GGUF_CORE_PYTHON,
+        choices=list(GGUF_ENGINE_MODES),
+        help="Select the GGUF engine implementation while keeping the same runtime hyperparameters."
+    )
+    parser.add_argument(
         "--max-sessions",
         type=int,
         default=1,
@@ -147,6 +155,7 @@ def main():
     config = EngineConfig(
         model_path=args.model,
         backend=args.backend,
+        gguf_engine_mode=args.gguf_engine_mode,
         context_window=args.context_window,
         max_sessions=args.max_sessions,
         server_port=args.server_port,

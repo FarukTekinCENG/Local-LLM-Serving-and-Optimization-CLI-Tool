@@ -23,6 +23,7 @@ from typing import Any, Dict, Generator, List, Optional, Union
 
 from .config import EngineConfig
 from .adapters.base import GenerateResult
+from .gguf_modes import is_cpp_gguf_engine_mode
 
 logger = logging.getLogger("slimserve.engine")
 
@@ -314,8 +315,13 @@ class Engine:
 
     def _build_adapter(self):
         if self.config.backend == "llama_server":
-            from .adapters.llama_server_adapter import LlamaServerAdapter
-            return LlamaServerAdapter(self.config)
+            if is_cpp_gguf_engine_mode(self.config.gguf_engine_mode):
+                from .adapters.gguf_core_cpp_adapter import GGUFCoreCppAdapter
+
+                return GGUFCoreCppAdapter(self.config)
+            from .adapters.gguf_core_python_adapter import GGUFCorePythonAdapter
+
+            return GGUFCorePythonAdapter(self.config)
         if self.config.backend == "gguf":
             from .adapters.gguf_adapter import GGUFAdapter
             return GGUFAdapter(self.config)

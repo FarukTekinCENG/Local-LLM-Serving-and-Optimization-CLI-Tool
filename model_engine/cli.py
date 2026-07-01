@@ -44,6 +44,13 @@ from .runners import (
 ensure_repo_imports()
 
 from slimserve import Engine, EngineConfig  # type: ignore
+from slimserve.adapters.gguf_core_cpp_adapter import GGUFCoreCppAdapter  # type: ignore
+from slimserve.gguf_modes import (  # type: ignore
+    GGUF_ENGINE_MODES,
+    OPTIM_GGUF_CORE_CPP,
+    OPTIM_GGUF_CORE_PYTHON,
+    is_cpp_gguf_engine_mode,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -229,6 +236,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run a parametrized multi-backend benchmark spec",
     )
     matrix_parser.add_argument("--spec", required=True)
+    matrix_parser.add_argument(
+        "--gguf-engine-mode",
+        choices=list(GGUF_ENGINE_MODES),
+        default=OPTIM_GGUF_CORE_PYTHON,
+        help="Override the GGUF engine implementation for engine runners in the selected spec.",
+    )
     matrix_parser.add_argument("--output-root", default=str(ROOT / "tests"))
 
     return parser
@@ -255,6 +268,12 @@ def add_shared_engine_args(parser: argparse.ArgumentParser) -> None:
         help="Optional explicit v002 runtime profile name",
     )
     parser.add_argument("--backend", choices=["auto", "hf", "gguf", "llama_server"], default="auto")
+    parser.add_argument(
+        "--gguf-engine-mode",
+        choices=list(GGUF_ENGINE_MODES),
+        default=OPTIM_GGUF_CORE_PYTHON,
+        help="Select the GGUF engine implementation while keeping runtime/profile hyperparameters shared.",
+    )
     parser.add_argument("--vram-mib", type=int, default=4096)
     parser.add_argument("--extra-config", default=None, help="Inline JSON object merged into EngineConfig")
 
@@ -637,6 +656,7 @@ def _engine_runner_from_model(args, model: str) -> EngineRunner:
         mode=args.mode,
         runtime_profile_name=args.runtime_profile,
         vram_mib=args.vram_mib,
+        gguf_engine_mode=getattr(args, "gguf_engine_mode", OPTIM_GGUF_CORE_PYTHON),
     )
     extra = parse_extra_config(args.extra_config)
     if extra:
@@ -644,8 +664,24 @@ def _engine_runner_from_model(args, model: str) -> EngineRunner:
     return runner
 
 
+def _ensure_gguf_cpp_backend_available(backend: str, gguf_engine_mode: str) -> None:
+    if backend in {"llama_server", "gguf"} and is_cpp_gguf_engine_mode(gguf_engine_mode):
+        GGUFCoreCppAdapter.preflight()
+
+
+def _spec_uses_llama_server_engine(spec: Dict[str, Any]) -> bool:
+    for runner in spec.get("runners", []):
+        if runner.get("type") != "engine":
+            continue
+        backend = runner.get("backend") or runner.get("config", {}).get("backend")
+        if backend == "llama_server":
+            return True
+    return False
+
+
 def command_generate(args) -> int:
     runner = _engine_runner_from_args(args)
+    _ensure_gguf_cpp_backend_available(runner.config.backend, runner.config.gguf_engine_mode)
     with Engine(args.model, config=runner.config) as engine:
         result = engine.generate(
             prompt=args.prompt,
@@ -726,6 +762,10 @@ def command_config(args) -> int:
 def command_serve(args) -> int:
     if args.runtime_profile is None:
         args.runtime_profile = default_runtime_profile_for(args.model)
+    _ensure_gguf_cpp_backend_available(
+        resolve_backend(args.backend, args.model),
+        getattr(args, "gguf_engine_mode", OPTIM_GGUF_CORE_PYTHON),
+    )
 
     resolved = resolve_model(
         args.model,
@@ -815,6 +855,7 @@ def command_compare(args) -> int:
     _validate_local_model_reference(args.model, "compare")
     suite = load_suite(args.suite)
     engine_runner = _engine_runner_from_args(args)
+    _ensure_gguf_cpp_backend_available(engine_runner.config.backend, engine_runner.config.gguf_engine_mode)
     baseline_runner = default_baseline_runner(
         model=args.model,
         backend=resolve_backend(args.backend, args.model),
@@ -865,6 +906,7 @@ def command_benchmark(args) -> int:
     _validate_local_model_reference(args.model, "benchmark")
     suite = load_suite(args.suite)
     engine_runner = _engine_runner_from_args(args)
+    _ensure_gguf_cpp_backend_available(engine_runner.config.backend, engine_runner.config.gguf_engine_mode)
     samples = engine_runner.run_suite(suite, args.runs)
     summary_rows = summarize(samples)
     print(json.dumps({"summary": summary_rows}, indent=2, ensure_ascii=False))
@@ -872,7 +914,35 @@ def command_benchmark(args) -> int:
 
 
 def command_benchmark_matrix(args) -> int:
-    result = run_generic_benchmark(Path(args.spec), Path(args.output_root))
+    spec_path = Path(args.spec)
+    gguf_engine_mode = getattr(args, "gguf_engine_mode", OPTIM_GGUF_CORE_PYTHON)
+    if gguf_engine_mode == OPTIM_GGUF_CORE_PYTHON:
+        result = run_generic_benchmark(spec_path, Path(args.output_root))
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+
+    with spec_path.open("r", encoding="utf-8") as handle:
+        spec = json.load(handle)
+    if _spec_uses_llama_server_engine(spec):
+        _ensure_gguf_cpp_backend_available("llama_server", gguf_engine_mode)
+    for runner in spec.get("runners", []):
+        if runner.get("type") != "engine":
+            continue
+        backend = runner.get("backend") or runner.get("config", {}).get("backend")
+        if backend != "llama_server":
+            continue
+        config = dict(runner.get("config", {}))
+        config["gguf_engine_mode"] = gguf_engine_mode
+        runner["config"] = config
+    with tempfile.NamedTemporaryFile(
+        "w",
+        suffix="-benchmark-matrix.json",
+        delete=False,
+        encoding="utf-8",
+    ) as handle:
+        json.dump(spec, handle, indent=2, ensure_ascii=False)
+        patched_spec_path = Path(handle.name)
+    result = run_generic_benchmark(patched_spec_path, Path(args.output_root))
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 

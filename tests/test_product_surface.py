@@ -2,18 +2,22 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest import mock
 
 from model_engine.bootstrap import ROOT
 from model_engine.cli import _native_benchmark_spec, _validate_native_benchmark_inputs, main
 from model_engine.generic_benchmark import (
     _build_comparisons,
     _engine_runtime_meta,
+    _run_openai_runner,
     _raw_llama_args,
+    _run_hf_native_runner,
     _runner_config_for_scenario,
 )
 from model_engine.model_registry import (
@@ -24,8 +28,15 @@ from model_engine.model_registry import (
 )
 from model_engine.presets import load_presets, optimization_inventory
 from model_engine.reporting import make_vega_lite_specs, next_run_dir
-from slimserve import EngineConfig  # type: ignore
-from slimserve.adapters.hf_loading import select_hf_input_device  # type: ignore
+from model_engine.runners import EngineRunner
+from slimserve import Engine, EngineConfig  # type: ignore
+from slimserve.adapters.gguf_core_cpp_adapter import GGUFCoreCppAdapter  # type: ignore
+from slimserve.adapters.hf_loading import (  # type: ignore
+    build_hf_model_kwargs,
+    load_hf_causal_lm_with_fallback,
+    select_hf_input_device,
+)
+from slimserve.gguf_modes import OPTIM_GGUF_CORE_CPP, OPTIM_GGUF_CORE_PYTHON  # type: ignore
 from slimserve.adapters.llama_server_adapter import LlamaServerAdapter  # type: ignore
 
 
@@ -96,6 +107,10 @@ class ProductSurfaceTests(unittest.TestCase):
                 main(["native-benchmark", "--help"])
         self.assertEqual(ctx.exception.code, 0)
 
+    def test_engine_config_rejects_unknown_gguf_engine_mode(self) -> None:
+        with self.assertRaises(ValueError):
+            EngineConfig(model_path="/tmp/model.gguf", gguf_engine_mode="unknown-mode")
+
     def test_native_benchmark_quantization_is_applied_to_all_hf_runners(self) -> None:
         spec = _native_benchmark_spec(
             SimpleNamespace(
@@ -153,6 +168,7 @@ class ProductSurfaceTests(unittest.TestCase):
         )
         runners = {runner["name"]: runner for runner in native["runners"]}
         self.assertEqual(runners["hf-native-unoptimized"]["hf_quantization"], "none")
+        self.assertEqual(runners["engine-native-cpp"]["config"]["hf_quantization"], "none")
         self.assertTrue(runners["engine-native-cpp"]["config"]["native_core_required"])
         self.assertTrue(runners["engine-native-cpp"]["config"]["native_importance_from_attention"])
 
@@ -172,10 +188,23 @@ class ProductSurfaceTests(unittest.TestCase):
             "config/benchmark_specs/gemma4_matched_512_gpu.json",
         )
         runners = {runner["name"]: runner for runner in native["runners"]}
+        self.assertEqual(list(runners), ["engine-native-cpp"])
         self.assertEqual(runners["engine-native-cpp"]["config"]["hf_device_map"], "auto")
         self.assertEqual(runners["engine-native-cpp"]["config"]["hf_quantization"], "none")
 
     def test_select_hf_input_device_never_returns_meta(self) -> None:
+        class _FakeTorchDevice:
+            def __init__(self, value) -> None:
+                if hasattr(value, "type"):
+                    self.type = str(value.type)
+                else:
+                    self.type = str(value).split(":", 1)[0]
+
+        fake_torch = SimpleNamespace(
+            device=lambda value: _FakeTorchDevice(value),
+            cuda=SimpleNamespace(is_available=lambda: False),
+        )
+
         class _FakeTensor:
             def __init__(self, device: str) -> None:
                 self.device = type("Device", (), {"type": device})()
@@ -193,9 +222,213 @@ class ProductSurfaceTests(unittest.TestCase):
             def parameters(self):
                 yield _FakeTensor("meta")
 
-        device = select_hf_input_device(_FakeModel(), "cuda")
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            device = select_hf_input_device(_FakeModel(), "cuda")
         self.assertNotEqual(device.type, "meta")
         self.assertEqual(device.type, "cpu")
+
+    def test_hf_auto_device_map_includes_cpu_offload_budget_by_default(self) -> None:
+        class _FakeCuda:
+            @staticmethod
+            def is_available() -> bool:
+                return True
+
+            @staticmethod
+            def empty_cache() -> None:
+                return None
+
+            @staticmethod
+            def mem_get_info():
+                return 4096 * 1024 * 1024, 4096 * 1024 * 1024
+
+        fake_torch = SimpleNamespace(cuda=_FakeCuda())
+        with (
+            mock.patch("slimserve.adapters.hf_loading.has_accelerate", return_value=True),
+            mock.patch("slimserve.adapters.hf_loading._default_cpu_memory_cap_mib", return_value=32768),
+        ):
+            model_kwargs, use_device_map = build_hf_model_kwargs(
+                torch_module=fake_torch,
+                device="cuda",
+                dtype="float16",
+                quantization="none",
+                hf_device_map="auto",
+                hf_gpu_memory_mib=0,
+                hf_cpu_memory_mib=0,
+                hf_gpu_memory_margin_mib=1024,
+                hf_offload_folder="",
+            )
+
+        self.assertTrue(use_device_map)
+        self.assertEqual(model_kwargs["max_memory"][0], "3072MiB")
+        self.assertEqual(model_kwargs["max_memory"]["cpu"], "32768MiB")
+        self.assertIn("offload_folder", model_kwargs)
+        self.assertTrue(model_kwargs["offload_state_dict"])
+
+    def test_hf_loader_retries_meta_auto_map_with_disk_offload(self) -> None:
+        class _FakeModel:
+            def __init__(self, is_meta: bool) -> None:
+                self.is_meta = is_meta
+
+            def parameters(self):
+                yield SimpleNamespace(is_meta=self.is_meta)
+
+        class _FakeModelClass:
+            calls: list[tuple[str, dict]] = []
+
+            @classmethod
+            def from_pretrained(cls, model_ref: str, **kwargs):
+                cls.calls.append((model_ref, kwargs))
+                return _FakeModel(is_meta=len(cls.calls) == 1)
+
+        model, used_fallback = load_hf_causal_lm_with_fallback(
+            _FakeModelClass,
+            "fake-model",
+            {
+                "device_map": "auto",
+                "max_memory": {0: "1024MiB", "cpu": "32768MiB"},
+                "offload_buffers": True,
+                "dtype": "float16",
+            },
+        )
+
+        self.assertFalse(model.is_meta)
+        self.assertTrue(used_fallback)
+        self.assertEqual(len(_FakeModelClass.calls), 2)
+        self.assertEqual(_FakeModelClass.calls[1][1]["device_map"], "auto")
+        self.assertIn("cpu", _FakeModelClass.calls[1][1]["max_memory"])
+        self.assertTrue(_FakeModelClass.calls[1][1]["offload_buffers"])
+        self.assertTrue(_FakeModelClass.calls[1][1]["offload_state_dict"])
+        self.assertIn("offload_folder", _FakeModelClass.calls[1][1])
+
+    def test_hf_native_runner_clears_cuda_cache_after_success(self) -> None:
+        class _FakeTensor:
+            def __init__(self, values):
+                self.values = values
+                self.device = "cpu"
+                self.shape = self._shape(values)
+
+            @staticmethod
+            def _shape(values):
+                if isinstance(values, list) and values and isinstance(values[0], list):
+                    return (len(values), len(values[0]))
+                if isinstance(values, list):
+                    return (len(values),)
+                return ()
+
+            def to(self, device):
+                self.device = device
+                return self
+
+            def __getitem__(self, item):
+                if isinstance(item, tuple):
+                    rows, cols = item
+                    data = self.values[rows]
+                    if isinstance(data, list):
+                        data = data[cols]
+                    return _FakeTensor(data)
+                data = self.values[item]
+                if isinstance(data, list):
+                    return _FakeTensor(data)
+                return data
+
+        class _FakeNoGrad:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        fake_torch = ModuleType("torch")
+        fake_torch.float16 = "float16"
+        fake_torch.float32 = "float32"
+        fake_torch.device = lambda value: SimpleNamespace(type=str(value).split(":", 1)[0])
+        fake_torch.tensor = lambda values: _FakeTensor(values)
+        fake_torch.zeros = lambda size: _FakeTensor([0] * int(size))
+        fake_torch.no_grad = lambda: _FakeNoGrad()
+        fake_torch.cuda = SimpleNamespace(is_available=lambda: False)
+
+        class _FakeInputs(dict):
+            def to(self, device):
+                self["input_ids"] = self["input_ids"].to(device)
+                return self
+
+        class _FakeTokenizer:
+            pad_token = None
+            eos_token = "<eos>"
+            pad_token_id = 0
+
+            def __call__(self, prompt: str, return_tensors: str):
+                self.last_prompt = prompt
+                self.last_return_tensors = return_tensors
+                return _FakeInputs({"input_ids": fake_torch.tensor([[10, 11]])})
+
+            def decode(self, token_ids, skip_special_tokens: bool):
+                self.last_skip_special_tokens = skip_special_tokens
+                return "ok"
+
+        class _FakeEmbedding:
+            def parameters(self):
+                yield fake_torch.zeros(1)
+
+        class _FakeModel:
+            hf_device_map = {}
+
+            def __init__(self) -> None:
+                self.saw_temperature = False
+
+            def get_input_embeddings(self):
+                return _FakeEmbedding()
+
+            def parameters(self):
+                yield fake_torch.zeros(1)
+
+            def to(self, device):
+                self.device = device
+                return self
+
+            def eval(self):
+                self.evaluated = True
+                return self
+
+            def generate(self, **kwargs):
+                self.saw_temperature = "temperature" in kwargs
+                return fake_torch.tensor([[10, 11, 12]])
+
+        fake_tokenizer = _FakeTokenizer()
+        fake_model = _FakeModel()
+        spec = {
+            "models": {"hf_model": "fake-model"},
+            "generation": {"max_new_tokens": 1, "temperature": 0.0, "top_p": 0.9},
+            "rounds": 1,
+            "prompts": [{"id": "p1", "text": "hello"}],
+        }
+        runner = {
+            "name": "hf-native-unoptimized",
+            "role": "baseline",
+            "type": "hf_native",
+            "model": "$models.hf_model",
+            "device": "cpu",
+            "hf_quantization": "none",
+            "hf_device_map": "auto",
+        }
+        scenario = {"name": "single", "parallel": 1, "context_window": 16}
+        fake_transformers = ModuleType("transformers")
+        fake_transformers.AutoTokenizer = SimpleNamespace(
+            from_pretrained=mock.Mock(return_value=fake_tokenizer)
+        )
+        fake_transformers.AutoModelForCausalLM = SimpleNamespace(
+            from_pretrained=mock.Mock(return_value=fake_model)
+        )
+
+        with (
+            mock.patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}),
+            mock.patch("model_engine.generic_benchmark._clear_torch_cuda_cache") as clear_cache,
+        ):
+            result = _run_hf_native_runner(spec, runner, scenario)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertGreaterEqual(clear_cache.call_count, 2)
+        self.assertFalse(fake_model.saw_temperature)
 
     def test_prequantized_mode_rejects_full_precision_local_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,6 +518,68 @@ class ProductSurfaceTests(unittest.TestCase):
         config = _runner_config_for_scenario(runner, {"name": "single-q4"})
         self.assertEqual(config["kv_quantization"], "q4_0")
         self.assertEqual(config["server_cache_reuse"], 256)
+
+    def test_engine_selects_python_gguf_mode_adapter(self) -> None:
+        engine = Engine(
+            "/tmp/model.gguf",
+            config=EngineConfig(
+                model_path="/tmp/model.gguf",
+                backend="llama_server",
+                gguf_engine_mode=OPTIM_GGUF_CORE_PYTHON,
+            ),
+        )
+        self.assertEqual(type(engine._adapter).__name__, "GGUFCorePythonAdapter")
+
+    def test_engine_selects_cpp_gguf_mode_adapter(self) -> None:
+        engine = Engine(
+            "/tmp/model.gguf",
+            config=EngineConfig(
+                model_path="/tmp/model.gguf",
+                backend="llama_server",
+                gguf_engine_mode=OPTIM_GGUF_CORE_CPP,
+            ),
+        )
+        self.assertEqual(type(engine._adapter).__name__, "GGUFCoreCppAdapter")
+
+    def test_gguf_engine_modes_share_runtime_profile_hyperparameters(self) -> None:
+        presets = load_presets()
+        python_runner = EngineRunner(
+            model="/tmp/model.gguf",
+            backend="llama_server",
+            preset=presets["throughput"],
+            mode="throughput",
+            runtime_profile_name="llama-throughput-q4-p6",
+            vram_mib=4096,
+            gguf_engine_mode=OPTIM_GGUF_CORE_PYTHON,
+        )
+        cpp_runner = EngineRunner(
+            model="/tmp/model.gguf",
+            backend="llama_server",
+            preset=presets["throughput"],
+            mode="throughput",
+            runtime_profile_name="llama-throughput-q4-p6",
+            vram_mib=4096,
+            gguf_engine_mode=OPTIM_GGUF_CORE_CPP,
+        )
+
+        for field_name in (
+            "context_window",
+            "max_sessions",
+            "kv_quantization",
+            "flash_attention",
+            "server_batch_size",
+            "server_ubatch_size",
+            "server_fit_target_mib",
+            "server_cache_reuse",
+            "server_context_shift",
+        ):
+            self.assertEqual(
+                getattr(python_runner.config, field_name),
+                getattr(cpp_runner.config, field_name),
+                field_name,
+            )
+        self.assertEqual(python_runner.config.gguf_engine_mode, OPTIM_GGUF_CORE_PYTHON)
+        self.assertEqual(cpp_runner.config.gguf_engine_mode, OPTIM_GGUF_CORE_CPP)
 
     def test_matrix_comparisons_keep_baseline_meaning_separate(self) -> None:
         summary = [
@@ -401,6 +696,137 @@ class ProductSurfaceTests(unittest.TestCase):
         )
         self.assertTrue(comparisons[0]["capacity_success"])
         self.assertIsNone(comparisons[0]["speedup_vs_baseline"])
+
+    def test_benchmark_matrix_cli_overrides_gguf_engine_mode_for_engine_runners(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / "spec.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "name": "demo",
+                        "models": {"engine_model": "/tmp/model.gguf"},
+                        "generation": {"max_new_tokens": 8, "temperature": 0.0, "top_p": 0.9},
+                        "rounds": 1,
+                        "prompts": [{"id": "p1", "text": "hi"}],
+                        "scenarios": [{"name": "s1", "parallel": 1, "context_window": 512}],
+                        "runners": [
+                            {
+                                "name": "engine",
+                                "role": "engine",
+                                "type": "engine",
+                                "model": "$models.engine_model",
+                                "backend": "llama_server",
+                                "config": {"flash_attention": True},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            captured = {}
+
+            def _fake_run(spec_file: Path, output_root: Path):
+                captured["spec"] = json.loads(spec_file.read_text(encoding="utf-8"))
+                captured["output_root"] = str(output_root)
+                return {"run_dir": "/tmp/run001", "summary": [], "comparisons": []}
+
+            with (
+                mock.patch.object(GGUFCoreCppAdapter, "preflight", return_value=None),
+                mock.patch("model_engine.cli.run_generic_benchmark", side_effect=_fake_run),
+                redirect_stdout(io.StringIO()),
+            ):
+                result = main(
+                    [
+                        "benchmark-matrix",
+                        "--spec",
+                        str(spec_path),
+                        "--gguf-engine-mode",
+                        OPTIM_GGUF_CORE_CPP,
+                    ]
+                )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            captured["spec"]["runners"][0]["config"]["gguf_engine_mode"],
+            OPTIM_GGUF_CORE_CPP,
+        )
+        self.assertTrue(captured["spec"]["runners"][0]["config"]["flash_attention"])
+
+    def test_benchmark_matrix_cpp_mode_runs_after_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / "spec.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "name": "demo",
+                        "generation": {"max_new_tokens": 8, "temperature": 0.0, "top_p": 0.9},
+                        "rounds": 1,
+                        "prompts": [{"id": "p1", "text": "hi"}],
+                        "scenarios": [{"name": "s1", "parallel": 1, "context_window": 512}],
+                        "runners": [
+                            {
+                                "name": "engine",
+                                "role": "engine",
+                                "type": "engine",
+                                "model": "/tmp/model.gguf",
+                                "backend": "llama_server",
+                                "config": {"flash_attention": True},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(GGUFCoreCppAdapter, "preflight", return_value=None),
+                mock.patch("model_engine.cli.run_generic_benchmark", return_value={"run_dir": "/tmp/run001"}) as run_benchmark,
+            ):
+                result = main(
+                    [
+                        "benchmark-matrix",
+                        "--spec",
+                        str(spec_path),
+                        "--gguf-engine-mode",
+                        OPTIM_GGUF_CORE_CPP,
+                    ]
+                )
+
+        self.assertEqual(result, 0)
+        run_benchmark.assert_called_once()
+
+    def test_openai_runner_returns_structured_result(self) -> None:
+        spec = {
+            "generation": {"max_new_tokens": 8, "temperature": 0.0, "top_p": 0.9},
+            "rounds": 1,
+            "prompts": [{"id": "p1", "text": "hi"}],
+        }
+        runner = {
+            "name": "api-baseline",
+            "role": "baseline",
+            "type": "openai_api",
+            "api_base": "http://127.0.0.1:9999/v1",
+            "model": "demo-model",
+            "baseline_kind": "external_provider",
+        }
+        scenario = {"name": "s1", "parallel": 1}
+
+        with mock.patch(
+            "model_engine.generic_benchmark._one_openai_request",
+            return_value={
+                "latency_sec": 0.5,
+                "tokens_per_sec": 16.0,
+                "prompt_tokens": 4,
+                "completion_tokens": 8,
+                "output_preview": "ok",
+            },
+        ):
+            result = _run_openai_runner(spec, runner, scenario)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["runner"], "api-baseline")
+        self.assertEqual(result["type"], "openai_api")
+        self.assertEqual(len(result["samples"]), 1)
+        self.assertEqual(result["samples"][0]["completion_tokens"], 8)
 
     def test_engine_value_spec_has_required_baselines(self) -> None:
         spec_path = ROOT / "config" / "benchmark_specs" / "lmstudio_gemma4_engine_value.json"

@@ -33,6 +33,7 @@ ensure_repo_imports()
 from slimserve import Engine, EngineConfig  # type: ignore
 from slimserve.adapters.hf_loading import (  # type: ignore
     build_hf_model_kwargs,
+    load_hf_causal_lm_with_fallback,
     select_hf_input_device,
     summarize_hf_device_placement,
 )
@@ -154,6 +155,16 @@ def _environment_meta(spec: Dict[str, Any]) -> Dict[str, Any]:
         "gpu": _nvidia_smi_probe(),
         "models": _model_fingerprints(spec),
     }
+
+
+def _clear_torch_cuda_cache() -> None:
+    gc.collect()
+    try:
+        import torch
+    except Exception:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _chat_request(api_base: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -527,6 +538,7 @@ def _run_openai_runner(
         "status": "ok",
         **_runner_result_meta(runner),
     }
+    return result
 
 
 def _one_engine_request(engine: Engine, prompt: str, generation: Dict[str, Any], session_id: str) -> Dict[str, Any]:
@@ -568,8 +580,11 @@ def _engine_runtime_meta(memory_stats: Dict[str, Any]) -> Dict[str, Any]:
     )
     return {
         "runtime_backend": memory_stats.get("backend", ""),
+        "gguf_engine_mode": str(memory_stats.get("gguf_engine_mode", "")),
+        "gguf_engine_mode_effective": str(memory_stats.get("gguf_engine_mode_effective", "")),
         "hf_quantization": str(memory_stats.get("hf_quantization", "")),
         "hf_device_map": str(memory_stats.get("hf_device_map", "")),
+        "hf_cpu_fallback": bool(memory_stats.get("hf_cpu_fallback", False)),
         "hf_device_placement": memory_stats.get("hf_device_placement", {}),
         "native_core_enabled": bool(native_core.get("enabled", False)),
         "native_core_available": bool(native_core.get("available", False)),
@@ -589,6 +604,7 @@ def _run_engine_runner(
     runner: Dict[str, Any],
     scenario: Dict[str, Any],
 ) -> Dict[str, Any]:
+    _clear_torch_cuda_cache()
     generation = spec["generation"]
     prompts = scenario.get("prompts") or spec["prompts"]
     rounds = int(scenario.get("rounds", spec.get("rounds", 1)))
@@ -607,44 +623,49 @@ def _run_engine_runner(
     rounds_data = []
     runtime_stats: Dict[str, Any] = {}
     runtime_meta: Dict[str, Any] = {}
-    with Engine(_resolve_model_ref(spec, runner["model"]), config=cfg) as engine:
-        engine.generate("Warm up in one short sentence.", max_new_tokens=16, temperature=0.1)
-        for round_index in range(1, rounds + 1):
-            started = time.perf_counter()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
-                futures = [
-                    pool.submit(
-                        _one_engine_request,
-                        engine,
-                        prompts[i % len(prompts)]["text"],
-                        generation,
-                        f"{scenario['name']}-r{round_index}-q{i+1}",
-                    )
-                    for i in range(parallel)
-                ]
-                rows = [future.result() for future in futures]
-            wall = time.perf_counter() - started
-            total_tokens = sum(row["completion_tokens"] for row in rows)
-            rounds_data.append(
-                {
-                    "aggregate_tokens_per_sec": total_tokens / max(wall, 1e-9),
-                    "wall_sec": wall,
-                    "rows": rows,
-                }
-            )
-            for idx, row in enumerate(rows, start=1):
-                samples.append(
+    engine_obj = Engine(_resolve_model_ref(spec, runner["model"]), config=cfg)
+    try:
+        with engine_obj as engine:
+            engine.generate("Warm up in one short sentence.", max_new_tokens=16, temperature=0.1)
+            for round_index in range(1, rounds + 1):
+                started = time.perf_counter()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+                    futures = [
+                        pool.submit(
+                            _one_engine_request,
+                            engine,
+                            prompts[i % len(prompts)]["text"],
+                            generation,
+                            f"{scenario['name']}-r{round_index}-q{i+1}",
+                        )
+                        for i in range(parallel)
+                    ]
+                    rows = [future.result() for future in futures]
+                wall = time.perf_counter() - started
+                total_tokens = sum(row["completion_tokens"] for row in rows)
+                rounds_data.append(
                     {
-                        "runner": runner["name"],
-                        "role": runner["role"],
-                        "scenario": scenario["name"],
-                        "round": round_index,
-                        "request_index": idx,
-                        **row,
+                        "aggregate_tokens_per_sec": total_tokens / max(wall, 1e-9),
+                        "wall_sec": wall,
+                        "rows": rows,
                     }
                 )
-        runtime_stats = engine.memory_stats()
-        runtime_meta = _engine_runtime_meta(runtime_stats)
+                for idx, row in enumerate(rows, start=1):
+                    samples.append(
+                        {
+                            "runner": runner["name"],
+                            "role": runner["role"],
+                            "scenario": scenario["name"],
+                            "round": round_index,
+                            "request_index": idx,
+                            **row,
+                        }
+                    )
+            runtime_stats = engine.memory_stats()
+            runtime_meta = _engine_runtime_meta(runtime_stats)
+    finally:
+        engine_obj.unload()
+        _clear_torch_cuda_cache()
     return {
         "runner": runner["name"],
         "role": runner["role"],
@@ -700,16 +721,19 @@ def _one_hf_native_request(
 
     inputs = tokenizer(prompt, return_tensors="pt").to(input_device)
     temperature = float(generation["temperature"])
+    do_sample = temperature > 0
+    generate_kwargs = {
+        **inputs,
+        "max_new_tokens": int(generation["max_new_tokens"]),
+        "do_sample": do_sample,
+        "pad_token_id": tokenizer.pad_token_id,
+    }
+    if do_sample:
+        generate_kwargs["temperature"] = max(temperature, 1e-5)
+        generate_kwargs["top_p"] = float(generation["top_p"])
     started = time.perf_counter()
     with torch.no_grad():
-        output = model.generate(
-            **inputs,
-            max_new_tokens=int(generation["max_new_tokens"]),
-            do_sample=temperature > 0,
-            temperature=max(temperature, 1e-5),
-            top_p=float(generation["top_p"]),
-            pad_token_id=tokenizer.pad_token_id,
-        )
+        output = model.generate(**generate_kwargs)
     elapsed = time.perf_counter() - started
     generated_ids = output[0][inputs["input_ids"].shape[-1] :]
     text = tokenizer.decode(generated_ids, skip_special_tokens=True)
@@ -731,6 +755,7 @@ def _run_hf_native_runner(
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    _clear_torch_cuda_cache()
     generation = spec["generation"]
     prompts = scenario.get("prompts") or spec["prompts"]
     rounds = int(scenario.get("rounds", spec.get("rounds", 1)))
@@ -751,74 +776,81 @@ def _run_hf_native_runner(
         hf_cpu_memory_mib=int(runner.get("hf_cpu_memory_mib", 0)),
         hf_gpu_memory_margin_mib=int(runner.get("hf_gpu_memory_margin_mib", 768)),
         hf_offload_folder=str(runner.get("hf_offload_folder", "")),
+        model_ref=model_ref,
     )
     model_kwargs["trust_remote_code"] = True
-    model = AutoModelForCausalLM.from_pretrained(model_ref, **model_kwargs)
-    if not use_device_map:
-        model.to(device)
-    model.eval()
-    input_device = select_hf_input_device(model, device)
-    runtime_meta = {
-        "hf_quantization": str(runner.get("hf_quantization", "none")),
-        "hf_device_map": str(runner.get("hf_device_map", "auto")),
-        "hf_device_placement": summarize_hf_device_placement(model, input_device),
-    }
-
-    samples = []
-    rounds_data = []
-    for round_index in range(1, rounds + 1):
-        started = time.perf_counter()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
-            futures = [
-                pool.submit(
-                    _one_hf_native_request,
-                    model,
-                    tokenizer,
-                    input_device,
-                    prompts[i % len(prompts)]["text"],
-                    generation,
-                )
-                for i in range(parallel)
-            ]
-            rows = [future.result() for future in futures]
-        wall = time.perf_counter() - started
-        total_tokens = sum(row["completion_tokens"] for row in rows)
-        rounds_data.append(
-            {
-                "aggregate_tokens_per_sec": total_tokens / max(wall, 1e-9),
-                "wall_sec": wall,
-                "rows": rows,
-            }
+    model = None
+    try:
+        model, hf_cpu_fallback = load_hf_causal_lm_with_fallback(
+            AutoModelForCausalLM,
+            model_ref,
+            model_kwargs,
+            trust_remote_code=False,
         )
-        for idx, row in enumerate(rows, start=1):
-            samples.append(
+        if not use_device_map:
+            model.to(device)
+        model.eval()
+        input_device = select_hf_input_device(model, device)
+        runtime_meta = {
+            "hf_quantization": str(runner.get("hf_quantization", "none")),
+            "hf_device_map": str(runner.get("hf_device_map", "auto")),
+            "hf_cpu_fallback": hf_cpu_fallback,
+            "hf_device_placement": summarize_hf_device_placement(model, input_device),
+        }
+
+        samples = []
+        rounds_data = []
+        for round_index in range(1, rounds + 1):
+            started = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+                futures = [
+                    pool.submit(
+                        _one_hf_native_request,
+                        model,
+                        tokenizer,
+                        input_device,
+                        prompts[i % len(prompts)]["text"],
+                        generation,
+                    )
+                    for i in range(parallel)
+                ]
+                rows = [future.result() for future in futures]
+            wall = time.perf_counter() - started
+            total_tokens = sum(row["completion_tokens"] for row in rows)
+            rounds_data.append(
                 {
-                    "runner": runner["name"],
-                    "role": runner["role"],
-                    "scenario": scenario["name"],
-                    "round": round_index,
-                    "request_index": idx,
-                    **row,
+                    "aggregate_tokens_per_sec": total_tokens / max(wall, 1e-9),
+                    "wall_sec": wall,
+                    "rows": rows,
                 }
             )
-    return {
-        "runner": runner["name"],
-        "role": runner["role"],
-        "type": runner["type"],
-        "scenario": scenario["name"],
-        "parallel": parallel,
-        "rounds": rounds,
-        "rounds_data": rounds_data,
-        "samples": samples,
-        "status": "ok",
-        "runtime_meta": runtime_meta,
-        **_runner_result_meta(runner),
-    }
-    del model
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return result
+            for idx, row in enumerate(rows, start=1):
+                samples.append(
+                    {
+                        "runner": runner["name"],
+                        "role": runner["role"],
+                        "scenario": scenario["name"],
+                        "round": round_index,
+                        "request_index": idx,
+                        **row,
+                    }
+                )
+        return {
+            "runner": runner["name"],
+            "role": runner["role"],
+            "type": runner["type"],
+            "scenario": scenario["name"],
+            "parallel": parallel,
+            "rounds": rounds,
+            "rounds_data": rounds_data,
+            "samples": samples,
+            "status": "ok",
+            "runtime_meta": runtime_meta,
+            **_runner_result_meta(runner),
+        }
+    finally:
+        del model
+        _clear_torch_cuda_cache()
 
 
 def _comparison_type(baseline_kind: str, same_scenario: bool) -> str:
@@ -1061,8 +1093,11 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
             "status",
             "error",
             "runtime_backend",
+            "gguf_engine_mode",
+            "gguf_engine_mode_effective",
             "hf_quantization",
             "hf_device_map",
+            "hf_cpu_fallback",
             "hf_device_placement",
             "native_core_enabled",
             "native_core_available",

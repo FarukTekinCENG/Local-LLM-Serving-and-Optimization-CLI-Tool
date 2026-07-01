@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
+from .gguf_modes import OPTIM_GGUF_CORE_PYTHON, validate_gguf_engine_mode
+
 
 @dataclass
 class EngineConfig:
@@ -25,6 +27,10 @@ class EngineConfig:
         HF model id, local directory path, or GGUF file path.
     backend : str
         "hf" | "gguf" | "llama_server" | "auto". Auto-detected from model_path if "auto".
+    gguf_engine_mode : str
+        GGUF execution mode. `optim_gguf_core_python` preserves the current
+        Python-orchestrated `llama-server` integration. `optim_gguf_core_cpp`
+        is reserved for the native GGUF backend feature track.
     device : str
         "cuda" | "cpu" | "mps". Default: "cuda".
     n_gpu_layers : int
@@ -83,6 +89,7 @@ class EngineConfig:
     # ── Core ──────────────────────────────────────────────────────────
     model_path: str = ""
     backend: str = "auto"           # "hf" | "gguf" | "llama_server" | "auto"
+    gguf_engine_mode: str = OPTIM_GGUF_CORE_PYTHON
     device: str = "cuda"
     n_gpu_layers: int = -1          # GGUF: -1 = all layers on GPU
     require_gpu: bool = True
@@ -167,6 +174,9 @@ class EngineConfig:
         known = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in d.items() if k in known}
         return cls(**filtered)
+
+    def __post_init__(self) -> None:
+        self.gguf_engine_mode = validate_gguf_engine_mode(self.gguf_engine_mode)
 
     def to_dict(self) -> dict:
         """Serialise config to a plain dictionary."""

@@ -47,7 +47,93 @@ providers still do not execute the native C++ KV policy.
 
 ---
 
-## Latest Engine-Value Matrix — 2026-06-30 19:16
+## Latest Engine-Value Matrix — 2026-07-01 10:04
+
+Report: `tests/run016/summary.md`
+
+This run used Gemma 4 E4B GGUF and the product benchmark matrix:
+
+```bash
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/lmstudio_gemma4_engine_value.json
+```
+
+| Scenario | Engine tok/s | Total potential vs original unoptimized | Same-scenario unoptimized | Same runtime flags | Live LM Studio |
+|---|---:|---:|---:|---:|---:|
+| single 4k p1 | `38.10` | `1.049x` | `1.049x` | `1.015x` | `1.133x` |
+| 16k p4 | `66.43` | `1.828x` | `1.086x` | `1.006x` | `1.154x` |
+| 24k p6 | `76.90` | `2.116x` | capacity pass | `1.000x` | `1.511x` |
+| 24k p6 no cache reuse | `76.90` | `2.116x` | capacity pass | `1.010x` | `1.543x` |
+
+Interpretation: the current local GGUF path shows a repeatable practical win.
+The engine reaches about `2.116x` total potential versus the original
+unoptimized single-slot baseline in p6/24k scenarios, and the direct
+unoptimized same-scenario baseline cannot initialize because CUDA allocation
+fails. That is a capacity win. The strict same-runtime comparison remains close
+to parity (`1.000x` to `1.015x`), so the live GGUF improvement is still mainly
+runtime stack selection: flash attention, KV quantization, continuous batching,
+context shift, prompt-cache reuse and unified KV. It is not yet evidence that
+the native C++ policy core controls real GGUF KV tensors.
+
+Engine runtime evidence confirms this scope:
+
+```text
+native_cpp_policy_core_controls_real_kv=false
+native_compaction_events=0
+native_tokens_dropped=0
+```
+
+---
+
+## GGUF Engine Mode Split — 2026-07-02 01:17-01:25
+
+Reports:
+
+- `tests/run019/summary.md`: `optim_gguf_core_cpp`, matched 512-token smoke.
+- `tests/run020/summary.md`: `optim_gguf_core_python`, matched 512-token smoke.
+- `tests/run021/summary.md`: `optim_gguf_core_cpp`, full engine-value matrix.
+
+Matched 512-token direct mode comparison:
+
+| Scenario | Mode | Engine tok/s | p95 latency | vs raw unoptimized | vs same runtime | vs LM Studio |
+|---|---|---:|---:|---:|---:|---:|
+| single 512 p1 | `optim_gguf_core_cpp` | `37.08` | `1.723s` | `1.194x` | `1.201x` | `1.241x` |
+| single 512 p1 | `optim_gguf_core_python` | `36.10` | `1.770s` | `1.116x` | `1.465x` | `1.193x` |
+| single 512 p1 | cpp vs python | `37.08` vs `36.10` | `1.723s` vs `1.770s` | `1.027x` | - | - |
+
+Interpretation: on the only directly matched cpp-vs-python run, the C++ feature
+track is `1.027x` faster than the Python GGUF mode (`+2.7%`). This is a small
+positive delta, not the large `~50%` result. The larger numbers are against
+external or less-optimized baselines, especially LM Studio and unoptimized
+direct `llama-server`.
+
+Full `optim_gguf_core_cpp` matrix:
+
+| Scenario | Engine tok/s | Same-scenario unoptimized | Same runtime flags | Live LM Studio |
+|---|---:|---:|---:|---:|
+| single 4k p1 | `37.91` | `1.083x` | `1.048x` | `1.162x` |
+| 16k p4 | `66.36` | `1.117x` | `1.036x` | `1.178x` |
+| 24k p6 | `77.02` | capacity pass | `1.003x` | `1.536x` |
+| 24k p6 no cache reuse | `75.35` | capacity pass | `0.997x` | `1.518x` |
+
+The full matrix confirms two things. First, `optim_gguf_core_cpp` is selectable
+and measurable through the benchmark surface. Second, the current feature track
+still runs through the CUDA `llama-server` runtime after validating the v012 C++
+probe; it does not yet control real GGUF KV tensors in-process.
+
+Runtime evidence:
+
+```text
+gguf_engine_mode=optim_gguf_core_cpp
+native_cpp_track_probe_validated=true
+in_process_llama_cpp=false
+python_managed_llama_server=true
+native_cpp_policy_core_controls_real_kv=false
+```
+
+---
+
+## Previous Engine-Value Matrix — 2026-06-30 19:16
 
 Report: `tests/run010/summary.md`
 

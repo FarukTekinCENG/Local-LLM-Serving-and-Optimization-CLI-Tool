@@ -159,12 +159,14 @@ class EngineRunner(BenchmarkRunner):
         mode: str,
         runtime_profile_name: Optional[str],
         vram_mib: int,
+        gguf_engine_mode: str = "optim_gguf_core_python",
         engine_name: str = "slimserve-engine",
     ):
         self.model = model
         self.backend = backend
         self.preset = preset
         self.mode = mode
+        self.gguf_engine_mode = gguf_engine_mode
         self.name = engine_name
         self.role = "engine"
         self.runtime_profile = pick_runtime_profile(
@@ -199,6 +201,7 @@ class EngineRunner(BenchmarkRunner):
             {
                 "model_path": self.model,
                 "backend": "hf" if self.backend == "hf" else "llama_server",
+                "gguf_engine_mode": self.gguf_engine_mode,
                 **defaults,
                 **patch,
                 **runtime_patch,
