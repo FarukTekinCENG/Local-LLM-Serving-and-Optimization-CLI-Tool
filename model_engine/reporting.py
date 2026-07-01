@@ -321,6 +321,15 @@ def write_markdown_summary(path: Path, report: Dict[str, Any]) -> None:
                 f"- GPU probe: `{'ok' if gpu.get('ok') else 'unavailable'}`",
             ]
         )
+    contract = report.get("benchmark_contract") or {}
+    if contract:
+        lines.extend(["", "## Benchmark Contract", ""])
+        for key, value in contract.items():
+            if isinstance(value, (dict, list)):
+                rendered = json.dumps(value, ensure_ascii=False)
+            else:
+                rendered = str(value)
+            lines.append(f"- {key}: `{rendered}`")
     for row in report["summary"]:
         lines.append(
             f"| {row['runner']} | {row['role']} | {row.get('status', 'ok')} | {row['mean_tokens_per_sec']:.2f} | "
@@ -337,13 +346,15 @@ def write_markdown_summary(path: Path, report: Dict[str, Any]) -> None:
                 "",
                 "## Engine Runtime Evidence",
                 "",
-                "| Runner | Backend | Native available | Native controls real KV | Native active sessions | Native compactions | Native dropped tokens |",
-                "|---|---|---:|---:|---:|---:|---:|",
+                "| Runner | Backend | HF quantization | HF device map | Native available | Native controls real KV | Native active sessions | Native compactions | Native dropped tokens |",
+                "|---|---|---|---|---:|---:|---:|---:|---:|",
             ]
         )
         for row in runtime_rows:
             lines.append(
                 f"| {row['runner']} | {row.get('runtime_backend', '-')} | "
+                f"{row.get('hf_quantization') or '-'} | "
+                f"{row.get('hf_device_map') or '-'} | "
                 f"`{row.get('native_core_available', False)}` | "
                 f"`{row.get('native_core_controls_real_kv', False)}` | "
                 f"{row.get('native_active_sessions', 0)} | "

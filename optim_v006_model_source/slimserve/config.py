@@ -114,6 +114,12 @@ class EngineConfig:
     # ── Hardware accelerators ─────────────────────────────────────────
     flash_attention: bool = True
     kv_quantization: str = "q8_0"   # "f16" | "q8_0" | "q4_0"
+    hf_quantization: str = "none"    # "none" | "bnb-4bit" | "bnb-8bit" | "prequantized"
+    hf_device_map: str = "auto"      # "auto" = CPU offload allowed, "gpu" = force all CUDA
+    hf_gpu_memory_mib: int = 0        # 0 = derive from currently free CUDA memory
+    hf_cpu_memory_mib: int = 0        # 0 = let Transformers/Accelerate decide
+    hf_gpu_memory_margin_mib: int = 768
+    hf_offload_folder: str = ""
     num_threads: int = -1            # -1 = auto
 
     # llama-server CUDA backend path. This is used when Python bindings are

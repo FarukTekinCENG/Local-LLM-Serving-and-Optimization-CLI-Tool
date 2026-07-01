@@ -1,0 +1,117 @@
+{
+  "name": "native-gemma4-cpp-matched-512-gpu",
+  "models": {
+    "hf_model": "/home/terminal/models/google-gemma-4-E4B-it-text-only"
+  },
+  "benchmark_contract": {
+    "paired_gguf_spec": "config/benchmark_specs/gemma4_matched_512_gpu.json",
+    "same_fields": [
+      "prompts",
+      "generation.max_new_tokens",
+      "generation.temperature",
+      "generation.top_p",
+      "rounds",
+      "scenarios.name",
+      "scenarios.parallel",
+      "scenarios.context_window"
+    ],
+    "weight_quantization": "HF Gemma4 runtime bitsandbytes 4-bit is not stable in this environment. This paired smoke uses HF full-precision loading with CPU/GPU offload so the benchmark can run and remain comparable on context, batching and generation settings.",
+    "kv_cache_quantization": "HF/Transformers does not expose llama.cpp q4_0 KV cache quantization. Native C++ rows control HF KV compaction policy.",
+    "placement": "CUDA HF rows use hf_device_map=auto so 4GB GPUs can offload modules to CPU. Copy this spec and set hf_device_map=gpu for strict GPU-only fit tests."
+  },
+  "generation": {
+    "max_new_tokens": 64,
+    "temperature": 0.0,
+    "top_p": 0.9
+  },
+  "rounds": 1,
+  "prompts": [
+    {
+      "id": "native-hf",
+      "text": "Write a compact technical note about local model inference optimization."
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "single-512-p1",
+      "parallel": 1,
+      "context_window": 512
+    }
+  ],
+  "runners": [
+    {
+      "name": "hf-native-unoptimized",
+      "role": "baseline",
+      "baseline_kind": "unoptimized",
+      "comparison_label": "Direct Transformers generate with matched HF loading",
+      "type": "hf_native",
+      "allow_failure": true,
+      "model": "$models.hf_model",
+      "device": "cuda",
+      "hf_quantization": "none",
+      "hf_device_map": "auto",
+      "hf_gpu_memory_margin_mib": 1024
+    },
+    {
+      "name": "engine-python-policy",
+      "role": "baseline",
+      "baseline_kind": "same_hyperparams_provider",
+      "comparison_label": "Engine HF path with Python KV policy",
+      "type": "engine",
+      "allow_failure": true,
+      "model": "$models.hf_model",
+      "backend": "hf",
+      "config": {
+        "backend": "hf",
+        "device": "cuda",
+        "require_gpu": true,
+        "hf_quantization": "none",
+        "hf_device_map": "auto",
+        "hf_gpu_memory_margin_mib": 1024,
+        "native_core_enabled": false,
+        "native_core_required": false,
+        "flash_attention": false,
+        "kv_compaction_enabled": true,
+        "kv_min_context_len": 128,
+        "kv_compaction_interval": 4,
+        "kv_compaction_threshold": 0.2,
+        "kv_max_dead_ratio": 0.3,
+        "kv_recent_window": 16,
+        "kv_prefix_protect": 8,
+        "layer_skip_enabled": false
+      }
+    },
+    {
+      "name": "engine-native-cpp",
+      "role": "engine",
+      "type": "engine",
+      "model": "$models.hf_model",
+      "backend": "hf",
+      "compare_to": [
+        "hf-native-unoptimized",
+        "engine-python-policy"
+      ],
+      "config": {
+        "backend": "hf",
+        "device": "cuda",
+        "require_gpu": true,
+        "hf_quantization": "none",
+        "hf_device_map": "auto",
+        "hf_gpu_memory_margin_mib": 1024,
+        "native_core_enabled": true,
+        "native_core_required": true,
+        "native_importance_from_attention": true,
+        "native_anchor_stride": 32,
+        "flash_attention": false,
+        "kv_compaction_enabled": true,
+        "kv_min_context_len": 128,
+        "kv_compaction_interval": 4,
+        "kv_compaction_threshold": 0.2,
+        "kv_max_dead_ratio": 0.3,
+        "kv_recent_window": 16,
+        "kv_prefix_protect": 8,
+        "layer_skip_enabled": false
+      }
+    }
+  ]
+}

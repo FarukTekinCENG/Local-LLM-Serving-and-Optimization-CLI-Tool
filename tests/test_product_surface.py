@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from model_engine.bootstrap import ROOT
-from model_engine.cli import _validate_native_benchmark_inputs, main
+from model_engine.cli import _native_benchmark_spec, _validate_native_benchmark_inputs, main
 from model_engine.generic_benchmark import (
     _build_comparisons,
     _engine_runtime_meta,
@@ -25,6 +25,7 @@ from model_engine.model_registry import (
 from model_engine.presets import load_presets, optimization_inventory
 from model_engine.reporting import make_vega_lite_specs, next_run_dir
 from slimserve import EngineConfig  # type: ignore
+from slimserve.adapters.hf_loading import select_hf_input_device  # type: ignore
 from slimserve.adapters.llama_server_adapter import LlamaServerAdapter  # type: ignore
 
 
@@ -94,6 +95,120 @@ class ProductSurfaceTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 main(["native-benchmark", "--help"])
         self.assertEqual(ctx.exception.code, 0)
+
+    def test_native_benchmark_quantization_is_applied_to_all_hf_runners(self) -> None:
+        spec = _native_benchmark_spec(
+            SimpleNamespace(
+                model="google/gemma-4-E4B-it",
+                prompt="hello",
+                prompt_repeat=1,
+                device="cuda",
+                runs=1,
+                parallel=1,
+                context_window=512,
+                max_new_tokens=16,
+                temperature=0.0,
+                top_p=0.9,
+                kv_min_context_len=128,
+                kv_compaction_interval=4,
+                kv_compaction_threshold=0.2,
+                kv_max_dead_ratio=0.3,
+                kv_recent_window=16,
+                kv_prefix_protect=8,
+                native_anchor_stride=32,
+                native_attention_scores=True,
+                hf_quantization="bnb-4bit",
+                hf_device_map="auto",
+                hf_gpu_memory_mib=0,
+                hf_cpu_memory_mib=0,
+                hf_gpu_memory_margin_mib=768,
+                hf_offload_folder="",
+                baseline_api_base=None,
+                baseline_model_id=None,
+                allow_native_fallback=False,
+            )
+        )
+        runners = {runner["name"]: runner for runner in spec["runners"]}
+        self.assertEqual(runners["hf-native-unoptimized"]["hf_quantization"], "bnb-4bit")
+        self.assertEqual(runners["engine-python-policy"]["config"]["hf_quantization"], "bnb-4bit")
+        self.assertEqual(runners["engine-native-cpp"]["config"]["hf_quantization"], "bnb-4bit")
+        self.assertEqual(runners["hf-native-unoptimized"]["hf_device_map"], "auto")
+        self.assertEqual(runners["engine-python-policy"]["config"]["hf_device_map"], "auto")
+        self.assertEqual(runners["engine-native-cpp"]["config"]["hf_device_map"], "auto")
+
+    def test_native_cpp_engine_value_spec_matches_gguf_scenarios(self) -> None:
+        gguf = json.loads(
+            (ROOT / "config/benchmark_specs/lmstudio_gemma4_engine_value.json").read_text(encoding="utf-8")
+        )
+        native = json.loads(
+            (ROOT / "config/benchmark_specs/native_gemma4_cpp_engine_value.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(native["generation"], gguf["generation"])
+        self.assertEqual(native["rounds"], gguf["rounds"])
+        self.assertEqual(native["prompts"], gguf["prompts"])
+        self.assertEqual(native["scenarios"], gguf["scenarios"])
+        self.assertEqual(
+            native["benchmark_contract"]["paired_gguf_spec"],
+            "config/benchmark_specs/lmstudio_gemma4_engine_value.json",
+        )
+        runners = {runner["name"]: runner for runner in native["runners"]}
+        self.assertEqual(runners["hf-native-unoptimized"]["hf_quantization"], "none")
+        self.assertTrue(runners["engine-native-cpp"]["config"]["native_core_required"])
+        self.assertTrue(runners["engine-native-cpp"]["config"]["native_importance_from_attention"])
+
+    def test_native_cpp_512_spec_matches_gguf_smoke_scenario(self) -> None:
+        gguf = json.loads(
+            (ROOT / "config/benchmark_specs/gemma4_matched_512_gpu.json").read_text(encoding="utf-8")
+        )
+        native = json.loads(
+            (ROOT / "config/benchmark_specs/native_gemma4_cpp_matched_512_gpu.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(native["generation"], gguf["generation"])
+        self.assertEqual(native["rounds"], gguf["rounds"])
+        self.assertEqual(native["prompts"], gguf["prompts"])
+        self.assertEqual(native["scenarios"], gguf["scenarios"])
+        self.assertEqual(
+            native["benchmark_contract"]["paired_gguf_spec"],
+            "config/benchmark_specs/gemma4_matched_512_gpu.json",
+        )
+        runners = {runner["name"]: runner for runner in native["runners"]}
+        self.assertEqual(runners["engine-native-cpp"]["config"]["hf_device_map"], "auto")
+        self.assertEqual(runners["engine-native-cpp"]["config"]["hf_quantization"], "none")
+
+    def test_select_hf_input_device_never_returns_meta(self) -> None:
+        class _FakeTensor:
+            def __init__(self, device: str) -> None:
+                self.device = type("Device", (), {"type": device})()
+
+        class _FakeEmbedding:
+            def parameters(self):
+                yield _FakeTensor("meta")
+
+        class _FakeModel:
+            hf_device_map = {"": "meta", "model.embed_tokens": "cpu"}
+
+            def get_input_embeddings(self):
+                return _FakeEmbedding()
+
+            def parameters(self):
+                yield _FakeTensor("meta")
+
+        device = select_hf_input_device(_FakeModel(), "cuda")
+        self.assertNotEqual(device.type, "meta")
+        self.assertEqual(device.type, "cpu")
+
+    def test_prequantized_mode_rejects_full_precision_local_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp)
+            (model_dir / "config.json").write_text('{"model_type": "gemma4"}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _validate_native_benchmark_inputs(
+                    SimpleNamespace(
+                        model=str(model_dir),
+                        device="auto",
+                        hf_quantization="prequantized",
+                    )
+                )
 
     def test_native_benchmark_rejects_gguf_model_refs(self) -> None:
         with self.assertRaises(ValueError):

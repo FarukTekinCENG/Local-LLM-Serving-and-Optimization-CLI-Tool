@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import gc
 import hashlib
-import importlib.util
 import logging
 import sys
 import time
@@ -25,10 +24,6 @@ from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 
 logger = logging.getLogger("slimserve.hf_adapter")
-
-
-def _has_accelerate() -> bool:
-    return importlib.util.find_spec("accelerate") is not None
 
 try:
     import torch
@@ -50,6 +45,11 @@ except ImportError:
     HAS_TRANSFORMERS = False
 
 from .base import BaseAdapter, GenerateResult
+from .hf_loading import (
+    build_hf_model_kwargs,
+    select_hf_input_device,
+    summarize_hf_device_placement,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +114,7 @@ class HFAdapter(BaseAdapter):
         self.model = None
         self.tokenizer = None
         self.device = config.device
+        self._input_device = None
         self._sessions: Dict[str, _SessionState] = {}
 
         # Lazy-import engine components (avoid circular imports)
@@ -137,11 +138,17 @@ class HFAdapter(BaseAdapter):
         else:
             dtype = torch.float32
 
-        model_kwargs: Dict[str, Any] = {"torch_dtype": dtype}
-        use_device_map = self.device == "cuda" and _has_accelerate()
-        if use_device_map:
-            model_kwargs["device_map"] = "auto"
-            model_kwargs["low_cpu_mem_usage"] = True
+        model_kwargs, use_device_map = build_hf_model_kwargs(
+            torch_module=torch,
+            device=self.device,
+            dtype=dtype,
+            quantization=getattr(self.config, "hf_quantization", "none"),
+            hf_device_map=getattr(self.config, "hf_device_map", "auto"),
+            hf_gpu_memory_mib=getattr(self.config, "hf_gpu_memory_mib", 0),
+            hf_cpu_memory_mib=getattr(self.config, "hf_cpu_memory_mib", 0),
+            hf_gpu_memory_margin_mib=getattr(self.config, "hf_gpu_memory_margin_mib", 768),
+            hf_offload_folder=getattr(self.config, "hf_offload_folder", ""),
+        )
 
         # Flash Attention 2
         if self.config.flash_attention:
@@ -168,6 +175,7 @@ class HFAdapter(BaseAdapter):
             if not use_device_map:
                 self.model.to(self.device)
             self.model.eval()
+            self._input_device = select_hf_input_device(self.model, self.device)
         except Exception as flash_err:
             # Retry without flash attention
             if "flash_attention_2" in model_kwargs:
@@ -183,6 +191,7 @@ class HFAdapter(BaseAdapter):
                 if not use_device_map:
                     self.model.to(self.device)
                 self.model.eval()
+                self._input_device = select_hf_input_device(self.model, self.device)
             else:
                 raise
 
@@ -241,7 +250,8 @@ class HFAdapter(BaseAdapter):
             return_tensors="pt",
             add_special_tokens=(session.absolute_position == 0),
         )
-        input_ids: "torch.Tensor" = inputs["input_ids"].to(self.device)
+        input_device = self._input_device or torch.device(self.device)
+        input_ids: "torch.Tensor" = inputs["input_ids"].to(input_device)
         prompt_tokens = input_ids.shape[-1]
         self._ensure_native_bridge(session, prompt_tokens)
 
@@ -250,7 +260,7 @@ class HFAdapter(BaseAdapter):
         cache_position = torch.arange(
             position_offset,
             position_offset + input_ids.shape[-1],
-            device=self.device,
+            device=input_device,
         )
 
         generated_tokens = 0
@@ -304,8 +314,8 @@ class HFAdapter(BaseAdapter):
 
                 # Update positions
                 position_offset += input_ids.shape[-1]
-                input_ids = torch.tensor([[next_token_id]], device=self.device)
-                cache_position = torch.tensor([position_offset], device=self.device)
+                input_ids = torch.tensor([[next_token_id]], device=input_device)
+                cache_position = torch.tensor([position_offset], device=input_device)
 
                 # --- Update attention EMA ---
                 if (
@@ -366,7 +376,8 @@ class HFAdapter(BaseAdapter):
             return_tensors="pt",
             add_special_tokens=(session.absolute_position == 0),
         )
-        input_ids = inputs["input_ids"].to(self.device)
+        input_device = self._input_device or torch.device(self.device)
+        input_ids = inputs["input_ids"].to(input_device)
         position_offset = session.absolute_position
         new_past = session.past_key_values
 
@@ -375,7 +386,7 @@ class HFAdapter(BaseAdapter):
                 cache_position = torch.arange(
                     position_offset,
                     position_offset + input_ids.shape[-1],
-                    device=self.device,
+                    device=input_device,
                 )
                 model_inputs: Dict[str, Any] = {
                     "input_ids": input_ids,
@@ -400,7 +411,7 @@ class HFAdapter(BaseAdapter):
                 yield token_text
 
                 position_offset += input_ids.shape[-1]
-                input_ids = torch.tensor([[next_token_id]], device=self.device)
+                input_ids = torch.tensor([[next_token_id]], device=input_device)
 
         session.past_key_values = new_past
         session.absolute_position = position_offset + 1
@@ -414,7 +425,14 @@ class HFAdapter(BaseAdapter):
             "backend": "huggingface",
             "model_path": self.config.model_path,
             "active_sessions": len(self._sessions),
+            "hf_quantization": getattr(self.config, "hf_quantization", "none"),
+            "hf_device_map": getattr(self.config, "hf_device_map", "auto"),
         }
+        if self.model is not None:
+            stats["hf_device_placement"] = summarize_hf_device_placement(
+                self.model,
+                self._input_device,
+            )
         if HAS_TORCH and torch.cuda.is_available():
             stats["cuda_allocated_gb"] = round(
                 torch.cuda.memory_allocated() / 1e9, 3

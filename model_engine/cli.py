@@ -96,6 +96,47 @@ def build_parser() -> argparse.ArgumentParser:
     native_benchmark_parser.add_argument("--kv-prefix-protect", type=int, default=128)
     native_benchmark_parser.add_argument("--native-anchor-stride", type=int, default=128)
     native_benchmark_parser.add_argument(
+        "--hf-quantization",
+        choices=["none", "bnb-4bit", "bnb-8bit", "prequantized"],
+        default="none",
+        help=(
+            "Apply the same HuggingFace load quantization to baseline and engine runners. "
+            "Use prequantized only with HF checkpoints that already contain quantization_config."
+        ),
+    )
+    native_benchmark_parser.add_argument(
+        "--hf-device-map",
+        choices=["auto", "gpu"],
+        default="auto",
+        help=(
+            "HF placement policy for CUDA runs. auto lets Accelerate offload modules to CPU "
+            "when the model cannot fit in VRAM; gpu forces the whole model onto GPU."
+        ),
+    )
+    native_benchmark_parser.add_argument(
+        "--hf-gpu-memory-mib",
+        type=int,
+        default=0,
+        help="CUDA memory cap for HF auto placement in MiB; 0 derives it from free VRAM.",
+    )
+    native_benchmark_parser.add_argument(
+        "--hf-cpu-memory-mib",
+        type=int,
+        default=0,
+        help="Optional CPU memory cap for HF auto placement in MiB; 0 leaves it to Accelerate.",
+    )
+    native_benchmark_parser.add_argument(
+        "--hf-gpu-memory-margin-mib",
+        type=int,
+        default=768,
+        help="VRAM safety margin subtracted from free CUDA memory for HF auto placement.",
+    )
+    native_benchmark_parser.add_argument(
+        "--hf-offload-folder",
+        default="",
+        help="Optional disk offload folder for HF auto placement if CPU memory is constrained.",
+    )
+    native_benchmark_parser.add_argument(
         "--native-attention-scores",
         action="store_true",
         help="Feed HF attention scores into the native C++ compaction policy",
@@ -377,12 +418,38 @@ def _validate_native_benchmark_inputs(args) -> None:
     if _is_local_model_path(model) and not Path(model).expanduser().exists():
         raise FileNotFoundError(f"HuggingFace model directory not found: {model}")
 
+    quantization = getattr(args, "hf_quantization", "none")
+    hf_device_map = getattr(args, "hf_device_map", "auto")
+    if hf_device_map not in {"auto", "gpu"}:
+        raise ValueError("--hf-device-map must be either 'auto' or 'gpu'")
+    for name in ("hf_gpu_memory_mib", "hf_cpu_memory_mib", "hf_gpu_memory_margin_mib"):
+        if int(getattr(args, name, 0)) < 0:
+            raise ValueError(f"--{name.replace('_', '-')} cannot be negative")
     missing = _missing_python_modules(["torch", "transformers", "huggingface_hub"])
+    if quantization in {"bnb-4bit", "bnb-8bit"}:
+        missing.extend(_missing_python_modules(["bitsandbytes", "accelerate"]))
+    if hf_device_map == "auto" and getattr(args, "device", "auto") == "cuda":
+        missing.extend(_missing_python_modules(["accelerate"]))
+    if quantization == "prequantized":
+        missing.extend(_missing_python_modules(["accelerate"]))
+        if _is_local_model_path(model):
+            config_path = Path(model).expanduser() / "config.json"
+            if not config_path.exists():
+                raise FileNotFoundError(f"prequantized HF model config not found: {config_path}")
+            with config_path.open("r", encoding="utf-8") as handle:
+                model_config = json.load(handle)
+            if not isinstance(model_config.get("quantization_config"), dict):
+                raise ValueError(
+                    "--hf-quantization prequantized requires a HF checkpoint that already contains "
+                    "config.json:quantization_config. The selected model is not pre-quantized; "
+                    "runtime bnb quantization is a different path and can still OOM on a 4GB GPU."
+                )
     if missing:
+        missing = sorted(set(missing))
         raise RuntimeError(
             "native-benchmark requires Python packages missing from the active environment: "
             f"{', '.join(missing)}. Install them in this environment, for example: "
-            "python -m pip install torch transformers huggingface_hub. "
+            "python -m pip install torch transformers huggingface_hub accelerate bitsandbytes. "
             "--skip-native-smoke only skips the C++ bridge smoke; it does not remove HF runtime dependencies."
         )
     if args.device == "cuda":
@@ -392,9 +459,21 @@ def _validate_native_benchmark_inputs(args) -> None:
             raise RuntimeError("native-benchmark --device cuda requires torch.cuda.is_available() == True")
 
 
+def _native_benchmark_hf_loading_config(args) -> Dict[str, Any]:
+    return {
+        "hf_quantization": getattr(args, "hf_quantization", "none"),
+        "hf_device_map": getattr(args, "hf_device_map", "auto"),
+        "hf_gpu_memory_mib": int(getattr(args, "hf_gpu_memory_mib", 0)),
+        "hf_cpu_memory_mib": int(getattr(args, "hf_cpu_memory_mib", 0)),
+        "hf_gpu_memory_margin_mib": int(getattr(args, "hf_gpu_memory_margin_mib", 768)),
+        "hf_offload_folder": getattr(args, "hf_offload_folder", ""),
+    }
+
+
 def _native_benchmark_spec(args) -> Dict[str, Any]:
     prompt = " ".join([args.prompt.strip()] * max(1, int(args.prompt_repeat)))
     device = _native_benchmark_device(args.device)
+    hf_loading_config = _native_benchmark_hf_loading_config(args)
     runners: List[Dict[str, Any]] = [
         {
             "name": "hf-native-unoptimized",
@@ -405,6 +484,7 @@ def _native_benchmark_spec(args) -> Dict[str, Any]:
             "model": "$models.hf_model",
             "device": device,
             "allow_failure": False,
+            **hf_loading_config,
         },
         {
             "name": "engine-python-policy",
@@ -432,6 +512,7 @@ def _native_benchmark_spec(args) -> Dict[str, Any]:
                 "kv_prefix_protect": int(args.kv_prefix_protect),
                 "layer_skip_enabled": False,
                 "require_gpu": device == "cuda",
+                **hf_loading_config,
             },
         },
     ]
@@ -478,6 +559,7 @@ def _native_benchmark_spec(args) -> Dict[str, Any]:
                 "native_importance_from_attention": bool(args.native_attention_scores),
                 "layer_skip_enabled": False,
                 "require_gpu": device == "cuda",
+                **hf_loading_config,
             },
         }
     )

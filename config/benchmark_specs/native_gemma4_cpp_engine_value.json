@@ -1,0 +1,150 @@
+{
+  "name": "native-gemma4-cpp-engine-value",
+  "models": {
+    "hf_model": "/home/terminal/models/google-gemma-4-E4B-it-text-only"
+  },
+  "benchmark_contract": {
+    "paired_gguf_spec": "config/benchmark_specs/lmstudio_gemma4_engine_value.json",
+    "same_fields": [
+      "prompts",
+      "generation.max_new_tokens",
+      "generation.temperature",
+      "generation.top_p",
+      "rounds",
+      "scenarios.name",
+      "scenarios.parallel",
+      "scenarios.context_window"
+    ],
+    "weight_quantization": "HF Gemma4 runtime bitsandbytes 4-bit is not stable in this environment. This paired matrix uses HF full-precision loading with CPU/GPU offload so the benchmark can run and remain comparable on context, batching and generation settings.",
+    "kv_cache_quantization": "HF/Transformers does not expose llama.cpp q4_0/q8_0 KV cache quantization. Native C++ rows control HF KV compaction policy, not GGUF KV quantization.",
+    "placement": "CUDA HF rows use hf_device_map=auto so 4GB GPUs can offload modules to CPU. Use hf_device_map=gpu in a copied spec for strict GPU-only fit tests."
+  },
+  "generation": {
+    "max_new_tokens": 128,
+    "temperature": 0.0,
+    "top_p": 0.9
+  },
+  "rounds": 2,
+  "prompts": [
+    {
+      "id": "privacy",
+      "text": "Write a compact note about why local models help privacy-sensitive workflows."
+    },
+    {
+      "id": "kv",
+      "text": "Explain how KV cache pressure shapes local inference throughput on small GPUs."
+    },
+    {
+      "id": "batching",
+      "text": "Describe why continuous batching helps when multiple short requests arrive together."
+    },
+    {
+      "id": "benchmark",
+      "text": "Summarize why repeatable benchmark harnesses are critical for model-engine development."
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "single-4096-p1",
+      "parallel": 1,
+      "context_window": 4096
+    },
+    {
+      "name": "parallel-16384-p4",
+      "parallel": 4,
+      "context_window": 16384
+    },
+    {
+      "name": "long-24576-p6",
+      "parallel": 6,
+      "context_window": 24576
+    },
+    {
+      "name": "max-throughput-24576-p6-no-cache-reuse",
+      "parallel": 6,
+      "context_window": 24576,
+      "reference": {
+        "label": "LM Studio unified_v002 best p6 q4 no-cache-reuse",
+        "tokens_per_sec": 82.196567,
+        "minimum_ratio": 0.95
+      }
+    }
+  ],
+  "runners": [
+    {
+      "name": "hf-native-unoptimized",
+      "role": "baseline",
+      "baseline_kind": "unoptimized",
+      "comparison_label": "Direct Transformers generate with matched HF loading",
+      "type": "hf_native",
+      "allow_failure": true,
+      "model": "$models.hf_model",
+      "device": "cuda",
+      "hf_quantization": "none",
+      "hf_device_map": "auto",
+      "hf_gpu_memory_margin_mib": 1024
+    },
+    {
+      "name": "engine-python-policy",
+      "role": "baseline",
+      "baseline_kind": "same_hyperparams_provider",
+      "comparison_label": "Engine HF path with Python KV policy",
+      "type": "engine",
+      "allow_failure": true,
+      "model": "$models.hf_model",
+      "backend": "hf",
+      "config": {
+        "backend": "hf",
+        "device": "cuda",
+        "require_gpu": true,
+        "hf_quantization": "none",
+        "hf_device_map": "auto",
+        "hf_gpu_memory_margin_mib": 1024,
+        "native_core_enabled": false,
+        "native_core_required": false,
+        "flash_attention": false,
+        "kv_compaction_enabled": true,
+        "kv_min_context_len": 1024,
+        "kv_compaction_interval": 8,
+        "kv_compaction_threshold": 0.3,
+        "kv_max_dead_ratio": 0.3,
+        "kv_recent_window": 256,
+        "kv_prefix_protect": 128,
+        "layer_skip_enabled": false
+      }
+    },
+    {
+      "name": "engine-native-cpp",
+      "role": "engine",
+      "type": "engine",
+      "model": "$models.hf_model",
+      "backend": "hf",
+      "compare_to": [
+        "single-4096-p1:hf-native-unoptimized",
+        "hf-native-unoptimized",
+        "engine-python-policy"
+      ],
+      "config": {
+        "backend": "hf",
+        "device": "cuda",
+        "require_gpu": true,
+        "hf_quantization": "none",
+        "hf_device_map": "auto",
+        "hf_gpu_memory_margin_mib": 1024,
+        "native_core_enabled": true,
+        "native_core_required": true,
+        "native_importance_from_attention": true,
+        "native_anchor_stride": 128,
+        "flash_attention": false,
+        "kv_compaction_enabled": true,
+        "kv_min_context_len": 1024,
+        "kv_compaction_interval": 8,
+        "kv_compaction_threshold": 0.3,
+        "kv_max_dead_ratio": 0.3,
+        "kv_recent_window": 256,
+        "kv_prefix_protect": 128,
+        "layer_skip_enabled": false
+      }
+    }
+  ]
+}

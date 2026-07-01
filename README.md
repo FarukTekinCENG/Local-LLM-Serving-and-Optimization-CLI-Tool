@@ -24,6 +24,19 @@ python3 -m model_engine generate --model meta-llama/Llama-3.2-1B --prompt "..." 
 python3 -m model_engine serve --model gemma-4-e4b-text-only
 ```
 
+## Documentation
+
+- [Usage guide](docs/USAGE.md): setup, CLI, native C++ smoke, HF bridge,
+  GGUF serving and benchmark commands.
+- [Performance guide](docs/PERFORMANCE_GUIDE.md): practical tuning commands,
+  C++ build flags and how to interpret benchmark multipliers.
+- [Packaging guide](docs/PACKAGING.md): verification and release archive
+  creation for handoff.
+- [Delivery summary](SUMMARY.md): what changed in the latest delivery.
+
+The out-of-scope MCP server prototype was removed. For local agentic clients,
+use the OpenAI-compatible endpoint started by `python3 -m model_engine serve`.
+
 GGUF/catalog install:
 
 ```bash
@@ -73,6 +86,44 @@ python3 -m model_engine native-benchmark \
   --parallel 1 \
   --context-window 4096 \
   --max-new-tokens 128
+```
+
+Large HF models can be loaded with CPU/GPU offload across all native benchmark
+runners. CUDA runs default to `--hf-device-map auto`, which lets Accelerate
+keep what fits on GPU and offload the rest to CPU instead of forcing the whole
+checkpoint into VRAM:
+
+```bash
+python3 -m model_engine native-benchmark \
+  --model google/gemma-4-E4B-it \
+  --device cuda \
+  --runs 1 \
+  --context-window 512 \
+  --max-new-tokens 64 \
+  --hf-quantization none \
+  --hf-device-map auto \
+  --native-attention-scores
+```
+
+Use `--hf-device-map gpu` only when proving a GPU-only fit. On 4GB cards,
+full-precision Gemma4 can still OOM in that mode while loading large embedding
+or output-head tensors. With `auto`, offloaded modules may remain fp32 on CPU;
+the report records the resulting HF device map.
+
+GGUF-matched C++ engine matrices are also available. Run the short matched
+512-token smoke first:
+
+```bash
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/native_gemma4_cpp_matched_512_gpu.json
+```
+
+Then run the full C++ matrix that mirrors
+`config/benchmark_specs/lmstudio_gemma4_engine_value.json` scenarios:
+
+```bash
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/native_gemma4_cpp_engine_value.json
 ```
 
 To force a short, compaction-focused native run during development:
@@ -166,18 +217,22 @@ http://127.0.0.1:18082/v1/
 
 ## Latest Recorded Signal
 
-`tests/run010` is the current engine-value matrix for Gemma 4 E4B GGUF on the
+`tests/run016` is the current engine-value matrix for Gemma 4 E4B GGUF on the
 local machine:
 
-- total potential vs original unoptimized single-slot baseline: `1.759x` at
-  p4/16k, `2.045x` at p6/24k, `2.007x` at p6/24k no-cache-reuse
-- same-scenario unoptimized baseline: `1.023x` single, `1.071x` p4/16k, and
-  capacity pass for p6/24k because the unoptimized baseline failed with CUDA OOM
-- same runtime flags vs direct `llama-server`: about `1.0x`, which confirms the
-  GGUF live gain comes from selecting the right llama.cpp runtime stack, not
-  from native C++ KV control
-- live LM Studio reference: `1.149x` single tok/s, `1.164x` p4/16k,
-  `1.551x` p6/24k, `1.457x` p6/24k no-cache-reuse
+- total potential vs original unoptimized single-slot baseline: `1.828x` at
+  p4/16k, `2.116x` at p6/24k, `2.116x` at p6/24k no-cache-reuse
+- same-scenario unoptimized baseline: `1.049x` single, `1.086x` p4/16k, and
+  capacity pass for both p6/24k scenarios because the unoptimized baseline
+  failed with CUDA OOM while the engine completed
+- same runtime flags vs direct `llama-server`: `1.015x` single, `1.006x`
+  p4/16k, `1.000x` p6/24k, `1.010x` p6/24k no-cache-reuse
+- live LM Studio reference: `1.133x` single tok/s, `1.154x` p4/16k,
+  `1.511x` p6/24k, `1.543x` p6/24k no-cache-reuse
+
+Strict interpretation: the GGUF live path delivers a clear practical runtime
+and capacity win, but not a native C++ KV-control win. In `run016`,
+`native_cpp_policy_core_controls_real_kv=false` for all GGUF engine rows.
 
 Treat these as local machine results, not portable guarantees. Re-run the
 engine-value matrix on the target machine before claiming a multiplier.

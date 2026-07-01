@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
+import gc
 import hashlib
 import importlib.metadata
-import importlib.util
 import json
 import os
 import platform
@@ -31,14 +31,15 @@ from .reporting import (
 ensure_repo_imports()
 
 from slimserve import Engine, EngineConfig  # type: ignore
+from slimserve.adapters.hf_loading import (  # type: ignore
+    build_hf_model_kwargs,
+    select_hf_input_device,
+    summarize_hf_device_placement,
+)
 from slimserve.adapters.gguf_adapter import resolve_gguf_path  # type: ignore
 
 
 _MODEL_HASH_SAMPLE_BYTES = 8 * 1024 * 1024
-
-
-def _has_accelerate() -> bool:
-    return importlib.util.find_spec("accelerate") is not None
 
 
 def load_spec(path: Path) -> Dict[str, Any]:
@@ -412,7 +413,7 @@ def _runner_allows_failure(runner: Dict[str, Any]) -> bool:
 
 
 def _failure_result(runner: Dict[str, Any], scenario: Dict[str, Any], exc: Exception) -> Dict[str, Any]:
-    return {
+    result = {
         "runner": runner["name"],
         "role": runner["role"],
         "type": runner["type"],
@@ -435,6 +436,7 @@ def _failure_result(runner: Dict[str, Any], scenario: Dict[str, Any], exc: Excep
         "error": str(exc)[-4000:],
         **_runner_result_meta(runner),
     }
+    return result
 
 
 def _one_openai_request(
@@ -513,7 +515,7 @@ def _run_openai_runner(
                     **row,
                 }
             )
-    return {
+    result = {
         "runner": runner["name"],
         "role": runner["role"],
         "type": runner["type"],
@@ -566,6 +568,9 @@ def _engine_runtime_meta(memory_stats: Dict[str, Any]) -> Dict[str, Any]:
     )
     return {
         "runtime_backend": memory_stats.get("backend", ""),
+        "hf_quantization": str(memory_stats.get("hf_quantization", "")),
+        "hf_device_map": str(memory_stats.get("hf_device_map", "")),
+        "hf_device_placement": memory_stats.get("hf_device_placement", {}),
         "native_core_enabled": bool(native_core.get("enabled", False)),
         "native_core_available": bool(native_core.get("available", False)),
         "native_core_required": bool(native_core.get("required", False)),
@@ -684,10 +689,16 @@ def _run_raw_llama_runner(
     return result
 
 
-def _one_hf_native_request(model, tokenizer, device: str, prompt: str, generation: Dict[str, Any]) -> Dict[str, Any]:
+def _one_hf_native_request(
+    model,
+    tokenizer,
+    input_device,
+    prompt: str,
+    generation: Dict[str, Any],
+) -> Dict[str, Any]:
     import torch
 
-    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    inputs = tokenizer(prompt, return_tensors="pt").to(input_device)
     temperature = float(generation["temperature"])
     started = time.perf_counter()
     with torch.no_grad():
@@ -729,18 +740,29 @@ def _run_hf_native_runner(
     tokenizer = AutoTokenizer.from_pretrained(model_ref, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    use_device_map = device == "cuda" and torch.cuda.is_available() and _has_accelerate()
-    model_kwargs = {
-        "trust_remote_code": True,
-        "torch_dtype": torch.float16 if device == "cuda" and torch.cuda.is_available() else torch.float32,
-    }
-    if use_device_map:
-        model_kwargs["device_map"] = "auto"
-        model_kwargs["low_cpu_mem_usage"] = True
+    dtype = torch.float16 if device == "cuda" and torch.cuda.is_available() else torch.float32
+    model_kwargs, use_device_map = build_hf_model_kwargs(
+        torch_module=torch,
+        device=device,
+        dtype=dtype,
+        quantization=str(runner.get("hf_quantization", "none")),
+        hf_device_map=str(runner.get("hf_device_map", "auto")),
+        hf_gpu_memory_mib=int(runner.get("hf_gpu_memory_mib", 0)),
+        hf_cpu_memory_mib=int(runner.get("hf_cpu_memory_mib", 0)),
+        hf_gpu_memory_margin_mib=int(runner.get("hf_gpu_memory_margin_mib", 768)),
+        hf_offload_folder=str(runner.get("hf_offload_folder", "")),
+    )
+    model_kwargs["trust_remote_code"] = True
     model = AutoModelForCausalLM.from_pretrained(model_ref, **model_kwargs)
     if not use_device_map:
         model.to(device)
     model.eval()
+    input_device = select_hf_input_device(model, device)
+    runtime_meta = {
+        "hf_quantization": str(runner.get("hf_quantization", "none")),
+        "hf_device_map": str(runner.get("hf_device_map", "auto")),
+        "hf_device_placement": summarize_hf_device_placement(model, input_device),
+    }
 
     samples = []
     rounds_data = []
@@ -752,7 +774,7 @@ def _run_hf_native_runner(
                     _one_hf_native_request,
                     model,
                     tokenizer,
-                    device,
+                    input_device,
                     prompts[i % len(prompts)]["text"],
                     generation,
                 )
@@ -789,8 +811,14 @@ def _run_hf_native_runner(
         "rounds_data": rounds_data,
         "samples": samples,
         "status": "ok",
+        "runtime_meta": runtime_meta,
         **_runner_result_meta(runner),
     }
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return result
 
 
 def _comparison_type(baseline_kind: str, same_scenario: bool) -> str:
@@ -897,6 +925,7 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
     spec = load_spec(spec_path)
     scenario_results = []
     sample_rows = []
+    scenario_index = {scenario["name"]: scenario for scenario in spec["scenarios"]}
     for scenario in spec["scenarios"]:
         previous_runner: Optional[Dict[str, Any]] = None
         for runner in _group_runners_for_fair_gpu_runs(spec["runners"]):
@@ -922,6 +951,12 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
                 if not _runner_allows_failure(runner):
                     raise
                 result = _failure_result(runner, scenario, exc)
+            if result is None:
+                result = _failure_result(
+                    runner,
+                    scenario,
+                    RuntimeError(f"{runner['type']} runner returned no result"),
+                )
             scenario_results.append(result)
             sample_rows.extend(result["samples"])
             previous_runner = runner
@@ -934,6 +969,7 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
     baseline_index: Dict[str, Dict[str, Any]] = {}
     for result in scenario_results:
         runtime_meta = dict(result.get("runtime_meta", {}))
+        scenario_meta = scenario_index.get(result["scenario"], {})
         if result.get("status") == "failed":
             summary = {
                 "runner": f"{result['scenario']}:{result['runner']}",
@@ -946,6 +982,8 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
                 "p95_latency_sec": 0.0,
                 "mean_completion_tokens": 0.0,
                 "scenario": result["scenario"],
+                "parallel": int(result.get("parallel", scenario_meta.get("parallel", 0)) or 0),
+                "context_window": int(scenario_meta.get("context_window", 0) or 0),
                 "runner_name": result["runner"],
                 "baseline_kind": result.get("baseline_kind", ""),
                 "comparison_label": result.get("comparison_label", result["runner"]),
@@ -968,6 +1006,8 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
                 "p95_latency_sec": _percentile(latency_values, 0.95),
                 "mean_completion_tokens": statistics.mean(completion_values),
                 "scenario": result["scenario"],
+                "parallel": int(result.get("parallel", scenario_meta.get("parallel", 0)) or 0),
+                "context_window": int(scenario_meta.get("context_window", 0) or 0),
                 "runner_name": result["runner"],
                 "baseline_kind": result.get("baseline_kind", ""),
                 "comparison_label": result.get("comparison_label", result["runner"]),
@@ -988,6 +1028,7 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
         "model": spec["models"],
         "benchmark_name": spec["name"],
         "spec_path": str(spec_path),
+        "benchmark_contract": spec.get("benchmark_contract", {}),
         "summary": summary_rows,
         "comparisons": comparisons,
         "results": scenario_results,
@@ -1012,12 +1053,17 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
             "p95_latency_sec",
             "mean_completion_tokens",
             "scenario",
+            "parallel",
+            "context_window",
             "runner_name",
             "baseline_kind",
             "comparison_label",
             "status",
             "error",
             "runtime_backend",
+            "hf_quantization",
+            "hf_device_map",
+            "hf_device_placement",
             "native_core_enabled",
             "native_core_available",
             "native_core_required",
