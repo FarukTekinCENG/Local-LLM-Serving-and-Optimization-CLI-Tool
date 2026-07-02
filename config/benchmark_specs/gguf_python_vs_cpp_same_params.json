@@ -1,0 +1,147 @@
+{
+  "name": "gguf-python-vs-cpp-same-params",
+  "models": {
+    "engine_model": "/home/terminal/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf"
+  },
+  "benchmark_contract": {
+    "purpose": "Measure the Python-managed GGUF engine mode against the native C++ GGUF worker with identical benchmark parameters.",
+    "only_intended_runner_difference": "runners.*.config.gguf_engine_mode",
+    "same_fields": [
+      "models.engine_model",
+      "generation.max_new_tokens",
+      "generation.temperature",
+      "generation.top_p",
+      "rounds",
+      "prompts",
+      "scenarios.name",
+      "scenarios.parallel",
+      "scenarios.context_window",
+      "runners.*.backend",
+      "runners.*.config.require_gpu",
+      "runners.*.config.flash_attention",
+      "runners.*.config.kv_quantization",
+      "runners.*.config.server_batch_size",
+      "runners.*.config.server_ubatch_size",
+      "runners.*.config.server_fit",
+      "runners.*.config.server_fit_target_mib",
+      "runners.*.config.server_fit_min_context",
+      "runners.*.config.server_context_shift",
+      "runners.*.config.server_cache_prompt",
+      "runners.*.config.server_cache_reuse",
+      "runners.*.config.server_cache_ram_mib",
+      "runners.*.config.server_kv_unified",
+      "runners.*.config.server_cache_idle_slots",
+      "runners.*.config.layer_skip_enabled"
+    ],
+    "notes": "The C++ worker now runs native in-process llama.cpp with the same optimization surface used by the Python-managed llama-server path: GPU-only load, flash attention, KV quantization, prompt cache/reuse, context shift, unified KV and continuous batching."
+  },
+  "generation": {
+    "max_new_tokens": 128,
+    "temperature": 0.0,
+    "top_p": 0.9
+  },
+  "rounds": 2,
+  "runner_cooldown_sec": 10,
+  "prompts": [
+    {
+      "id": "privacy",
+      "text": "Write a compact note about why local models help privacy-sensitive workflows."
+    },
+    {
+      "id": "kv",
+      "text": "Explain how KV cache pressure shapes local inference throughput on small GPUs."
+    },
+    {
+      "id": "batching",
+      "text": "Describe why continuous batching helps when multiple short requests arrive together."
+    },
+    {
+      "id": "benchmark",
+      "text": "Summarize why repeatable benchmark harnesses are critical for model-engine development."
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "single-4096-p1",
+      "parallel": 1,
+      "context_window": 4096
+    },
+    {
+      "name": "parallel-512-p2",
+      "parallel": 2,
+      "context_window": 512
+    },
+    {
+      "name": "single-8192-p1",
+      "parallel": 1,
+      "context_window": 8192
+    }
+  ],
+  "runners": [
+    {
+      "name": "engine-python-gguf",
+      "role": "baseline",
+      "baseline_kind": "same_hyperparams_provider",
+      "comparison_label": "Python-managed GGUF engine mode",
+      "type": "engine",
+      "model": "$models.engine_model",
+      "backend": "llama_server",
+      "config": {
+        "gguf_engine_mode": "optim_gguf_core_python",
+        "require_gpu": true,
+        "flash_attention": true,
+        "kv_quantization": "q4_0",
+        "server_batch_size": 2048,
+        "server_ubatch_size": 512,
+        "server_fit": true,
+        "server_fit_target_mib": 384,
+        "server_fit_min_context": 4096,
+        "server_context_shift": true,
+        "server_cache_prompt": true,
+        "server_cache_reuse": 256,
+        "server_cache_ram_mib": 0,
+        "server_kv_unified": true,
+        "server_cache_idle_slots": true,
+        "layer_skip_enabled": false
+      },
+      "scenario_configs": {
+        "single-8192-p1": {
+          "server_cache_reuse": 0
+        }
+      }
+    },
+    {
+      "name": "engine-cpp-gguf",
+      "role": "engine",
+      "type": "engine",
+      "model": "$models.engine_model",
+      "backend": "llama_server",
+      "compare_to": [
+        "engine-python-gguf"
+      ],
+      "config": {
+        "gguf_engine_mode": "optim_gguf_core_cpp",
+        "require_gpu": true,
+        "flash_attention": true,
+        "kv_quantization": "q4_0",
+        "server_batch_size": 2048,
+        "server_ubatch_size": 512,
+        "server_fit": true,
+        "server_fit_target_mib": 384,
+        "server_fit_min_context": 4096,
+        "server_context_shift": true,
+        "server_cache_prompt": true,
+        "server_cache_reuse": 256,
+        "server_cache_ram_mib": 0,
+        "server_kv_unified": true,
+        "server_cache_idle_slots": true,
+        "layer_skip_enabled": false
+      },
+      "scenario_configs": {
+        "single-8192-p1": {
+          "server_cache_reuse": 0
+        }
+      }
+    }
+  ]
+}

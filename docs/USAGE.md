@@ -21,14 +21,21 @@ Optional dependencies:
 ./venv/bin/python -m pip install -e '.[bench]'
 ```
 
-Use the GGUF extra only when you need the Python `llama-cpp-python` adapter:
+Use the GGUF extra only when you need the legacy Python `llama-cpp-python`
+adapter:
 
 ```bash
 ./venv/bin/python -m pip install -e '.[gguf]'
 ```
 
-For the preferred GGUF serving path, install a CUDA-capable `llama-server`
-binary separately and keep it available on `PATH`.
+GGUF work is split into two engine modes:
+
+- `optim_gguf_core_python`: current production path through the CUDA `llama-server`
+- `optim_gguf_core_cpp`: native C++ worker path using the `llama.cpp` C API
+
+For OpenAI-compatible serving, keep using `optim_gguf_core_python` because that
+path delegates HTTP serving to `llama-server`. For native C++ GGUF execution,
+use `generate` or `benchmark-matrix` with `--gguf-engine-mode optim_gguf_core_cpp`.
 
 ## 2. Inspect Available Optimizations
 
@@ -133,7 +140,7 @@ python3 -m model_engine native-benchmark \
 Do not pass a `.gguf` file to `native-benchmark`; that command requires a
 HuggingFace-format model directory or Hub id.
 
-## 5. GGUF / llama-server Serving
+## 5. GGUF C++ Generate And llama-server Serving
 
 Install or resolve a catalog model:
 
@@ -147,11 +154,23 @@ Start the OpenAI-compatible endpoint:
 ```bash
 python3 -m model_engine serve \
   --model gemma-4-e4b-text-only \
+  --gguf-engine-mode optim_gguf_core_python \
   --preset throughput \
   --mode throughput \
   --runtime-profile llama-throughput-q8 \
   --context-length 16384 \
   --parallel 4
+```
+
+Run one request through the native C++ GGUF worker:
+
+```bash
+python3 -m model_engine generate \
+  --model /path/to/model.gguf \
+  --backend llama_server \
+  --gguf-engine-mode optim_gguf_core_cpp \
+  --prompt "Write a compact note about local inference." \
+  --max-new-tokens 64
 ```
 
 Default endpoint:
@@ -161,6 +180,16 @@ http://127.0.0.1:18082/v1/
 ```
 
 ## 6. Benchmarks
+
+Same-parameter Python GGUF vs C++ GGUF comparison:
+
+```bash
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/gguf_python_vs_cpp_same_params_smoke.json
+
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/gguf_python_vs_cpp_same_params.json
+```
 
 Main engine-value matrix:
 
@@ -178,7 +207,6 @@ The optional MCP server prototype was removed from this delivery because it is
 outside the engine optimization scope. Agentic development clients should use
 the OpenAI-compatible local endpoint from `model_engine serve`.
 
-For GGUF today, measured gains come from selecting and launching the correct
-llama.cpp runtime stack. The native C++ policy core is buildable and wired into
-the HuggingFace bridge path, but it does not directly control llama.cpp/GGUF KV
-tensors without a deeper backend integration.
+For GGUF C++ mode, model load, tokenization, decode, sampling and
+detokenization run in `optim_v012_gguf_core_cpp/build/gguf_core_cpp_worker`.
+The Python layer only owns process lifecycle and the line protocol.

@@ -1,0 +1,87 @@
+{
+  "name": "gguf-python-vs-cpp-same-params-smoke",
+  "models": {
+    "engine_model": "/home/terminal/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf"
+  },
+  "benchmark_contract": {
+    "purpose": "Short same-parameter GGUF Python-vs-C++ check before the full matrix.",
+    "only_intended_runner_difference": "runners.*.config.gguf_engine_mode"
+  },
+  "generation": {
+    "max_new_tokens": 16,
+    "temperature": 0.0,
+    "top_p": 0.9
+  },
+  "runner_cooldown_sec": 8,
+  "rounds": 1,
+  "prompts": [
+    {
+      "id": "native-gguf",
+      "text": "Write a compact technical note about local model inference optimization."
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "single-256-p1",
+      "parallel": 1,
+      "context_window": 256
+    }
+  ],
+  "runners": [
+    {
+      "name": "engine-python-gguf",
+      "role": "baseline",
+      "baseline_kind": "same_hyperparams_provider",
+      "comparison_label": "Python-managed GGUF engine mode",
+      "type": "engine",
+      "model": "$models.engine_model",
+      "backend": "llama_server",
+      "config": {
+        "gguf_engine_mode": "optim_gguf_core_python",
+        "require_gpu": true,
+        "flash_attention": true,
+        "kv_quantization": "q4_0",
+        "server_batch_size": 256,
+        "server_ubatch_size": 128,
+        "server_fit": true,
+        "server_fit_target_mib": 128,
+        "server_fit_min_context": 256,
+        "server_context_shift": true,
+        "server_cache_prompt": true,
+        "server_cache_reuse": 0,
+        "server_cache_ram_mib": 0,
+        "server_kv_unified": true,
+        "server_cache_idle_slots": true,
+        "layer_skip_enabled": false
+      }
+    },
+    {
+      "name": "engine-cpp-gguf",
+      "role": "engine",
+      "type": "engine",
+      "model": "$models.engine_model",
+      "backend": "llama_server",
+      "compare_to": [
+        "engine-python-gguf"
+      ],
+      "config": {
+        "gguf_engine_mode": "optim_gguf_core_cpp",
+        "require_gpu": true,
+        "flash_attention": true,
+        "kv_quantization": "q4_0",
+        "server_batch_size": 256,
+        "server_ubatch_size": 128,
+        "server_fit": true,
+        "server_fit_target_mib": 128,
+        "server_fit_min_context": 256,
+        "server_context_shift": true,
+        "server_cache_prompt": true,
+        "server_cache_reuse": 0,
+        "server_cache_ram_mib": 0,
+        "server_kv_unified": true,
+        "server_cache_idle_slots": true,
+        "layer_skip_enabled": false
+      }
+    }
+  ]
+}

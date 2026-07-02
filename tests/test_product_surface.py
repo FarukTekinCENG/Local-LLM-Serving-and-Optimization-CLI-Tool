@@ -95,6 +95,21 @@ class ProductSurfaceTests(unittest.TestCase):
                 main(["serve", "--help"])
         self.assertEqual(ctx.exception.code, 0)
 
+    def test_serve_rejects_native_cpp_gguf_mode(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(io.StringIO()):
+            result = main(
+                [
+                    "serve",
+                    "--model",
+                    "gemma-4-e4b-text-only",
+                    "--gguf-engine-mode",
+                    OPTIM_GGUF_CORE_CPP,
+                ]
+            )
+        self.assertEqual(result, 1)
+        self.assertIn("serve currently exposes an OpenAI-compatible endpoint", err.getvalue())
+
     def test_cli_help_surfaces_native_smoke(self) -> None:
         with redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit) as ctx:
@@ -541,6 +556,49 @@ class ProductSurfaceTests(unittest.TestCase):
         )
         self.assertEqual(type(engine._adapter).__name__, "GGUFCoreCppAdapter")
 
+    def test_cpp_gguf_mode_builds_native_worker_args(self) -> None:
+        adapter = GGUFCoreCppAdapter(
+            EngineConfig(
+                model_path="/tmp/model.gguf",
+                backend="llama_server",
+                gguf_engine_mode=OPTIM_GGUF_CORE_CPP,
+                context_window=4096,
+                max_sessions=4,
+                server_batch_size=1024,
+                server_ubatch_size=256,
+                kv_quantization="q4_0",
+                server_cache_idle_slots=False,
+                server_slot_prompt_similarity=0.25,
+            )
+        )
+        adapter._model_path = "/tmp/model.gguf"
+        args = adapter._build_worker_args()
+        self.assertIn("gguf_core_cpp_worker", args[0])
+        self.assertEqual(args[args.index("--model") + 1], "/tmp/model.gguf")
+        self.assertEqual(args[args.index("--ctx-size") + 1], "4096")
+        self.assertEqual(args[args.index("--batch-size") + 1], "1024")
+        self.assertEqual(args[args.index("--ubatch-size") + 1], "256")
+        self.assertEqual(args[args.index("--parallel") + 1], "4")
+        self.assertEqual(args[args.index("--cache-type") + 1], "q4_0")
+        self.assertEqual(args[args.index("--cache-idle-slots") + 1], "0")
+        self.assertEqual(args[args.index("--slot-prompt-similarity") + 1], "0.25")
+
+    def test_cpp_gguf_mode_reports_native_in_process_backend(self) -> None:
+        adapter = GGUFCoreCppAdapter(
+            EngineConfig(
+                model_path="/tmp/model.gguf",
+                backend="llama_server",
+                gguf_engine_mode=OPTIM_GGUF_CORE_CPP,
+            )
+        )
+        stats = adapter.get_memory_stats()
+        self.assertEqual(stats["gguf_engine_mode"], OPTIM_GGUF_CORE_CPP)
+        self.assertEqual(stats["gguf_engine_mode_effective"], OPTIM_GGUF_CORE_CPP)
+        self.assertEqual(stats["backend"], "gguf_core_cpp")
+        self.assertTrue(stats["feature_coverage"]["in_process_llama_cpp"])
+        self.assertFalse(stats["feature_coverage"]["python_managed_llama_server"])
+        self.assertTrue(stats["feature_coverage"]["llama_cpp_continuous_batching"])
+
     def test_gguf_engine_modes_share_runtime_profile_hyperparameters(self) -> None:
         presets = load_presets()
         python_runner = EngineRunner(
@@ -835,6 +893,26 @@ class ProductSurfaceTests(unittest.TestCase):
         self.assertIn("unoptimized", kinds)
         self.assertIn("same_hyperparams_provider", kinds)
         self.assertIn("external_lmstudio", kinds)
+
+    def test_gguf_python_vs_cpp_specs_only_differ_by_engine_mode(self) -> None:
+        for filename in (
+            "gguf_python_vs_cpp_same_params.json",
+            "gguf_python_vs_cpp_same_params_smoke.json",
+        ):
+            data = json.loads((ROOT / "config" / "benchmark_specs" / filename).read_text(encoding="utf-8"))
+            runners = {runner["name"]: runner for runner in data["runners"]}
+            python_runner = runners["engine-python-gguf"]
+            cpp_runner = runners["engine-cpp-gguf"]
+            self.assertEqual(python_runner["type"], cpp_runner["type"])
+            self.assertEqual(python_runner["model"], cpp_runner["model"])
+            self.assertEqual(python_runner["backend"], cpp_runner["backend"])
+            self.assertEqual(python_runner.get("scenario_configs", {}), cpp_runner.get("scenario_configs", {}))
+
+            python_config = dict(python_runner["config"])
+            cpp_config = dict(cpp_runner["config"])
+            self.assertEqual(python_config.pop("gguf_engine_mode"), OPTIM_GGUF_CORE_PYTHON)
+            self.assertEqual(cpp_config.pop("gguf_engine_mode"), OPTIM_GGUF_CORE_CPP)
+            self.assertEqual(python_config, cpp_config)
 
     def test_raw_llama_args_can_disable_flash_attention(self) -> None:
         cfg = EngineConfig(

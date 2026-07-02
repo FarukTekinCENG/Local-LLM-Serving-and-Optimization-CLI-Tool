@@ -64,6 +64,27 @@ cmake --build optim_v004_hf_bridge/build --config Release -j
 
 ## 3. GGUF Throughput Recipes
 
+Native C++ GGUF single request:
+
+```bash
+python3 -m model_engine generate \
+  --model /path/to/model.gguf \
+  --backend llama_server \
+  --gguf-engine-mode optim_gguf_core_cpp \
+  --preset throughput \
+  --mode throughput \
+  --runtime-profile llama-throughput-q4-p6 \
+  --prompt "Write a compact note about local inference." \
+  --max-new-tokens 128 \
+  --memory-stats
+```
+
+This path loads and runs the GGUF model in
+`optim_v012_gguf_core_cpp/build/gguf_core_cpp_worker`. The Python layer only
+manages process lifecycle and the line protocol. OpenAI-compatible serving
+still uses `optim_gguf_core_python`, because that path delegates HTTP serving to
+`llama-server`.
+
 Single user, maximum practical context:
 
 ```bash
@@ -106,6 +127,20 @@ Recommended benchmark before claiming a multiplier:
 python3 -m model_engine benchmark-matrix \
   --spec config/benchmark_specs/lmstudio_gemma4_engine_value.json
 ```
+
+Same-parameter Python GGUF vs C++ GGUF comparison:
+
+```bash
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/gguf_python_vs_cpp_same_params_smoke.json
+
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/gguf_python_vs_cpp_same_params.json
+```
+
+In these specs, `engine-python-gguf` and `engine-cpp-gguf` use the same model,
+prompts, generation settings, context windows, batch sizes, KV type and runtime
+flags. The only intended config difference is `gguf_engine_mode`.
 
 Interpret the report by comparison type:
 
@@ -206,7 +241,10 @@ Success criteria:
 
 ## 5. Latest Known Local Signals
 
-The existing project reports show:
+The existing project reports were recorded before the native GGUF C++ worker
+was added, so they describe the optimized `llama-server` path. Re-run the GGUF
+matrix with `--gguf-engine-mode optim_gguf_core_cpp` on the target machine
+before claiming native-worker speedups. The older reports show:
 
 - `tests/run016` records the current Gemma 4 E4B GGUF engine-value matrix.
 - GGUF engine-value matrix shows `1.828x` total practical gain at p4/16k and

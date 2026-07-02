@@ -1,13 +1,14 @@
 # optim_v012_gguf_core_cpp
 
-Feature track for the native in-process GGUF C++ backend behind
+Feature track for the native GGUF C++ worker behind
 `--gguf-engine-mode optim_gguf_core_cpp`.
 
 Current status:
 
 - CLI/config routing exists in `optim_v006_model_source`
-- production GGUF path remains `optim_gguf_core_python`
-- this directory is the isolated build surface for the future native backend
+- `gguf_core_cpp_worker` loads GGUF models with the `llama.cpp` C API
+- Python talks to the worker over a small stdin/stdout protocol
+- OpenAI-compatible serving still belongs to `optim_gguf_core_python`
 
 Immediate goal:
 
@@ -15,10 +16,14 @@ Immediate goal:
 - run the model without the Python-managed `llama-server` process boundary
 - keep runtime/profile hyperparameters shared with the production GGUF mode
 
-Initial scaffold:
+The worker is a resident C++ process. Python starts it, sends generation
+requests over stdin/stdout and receives generated text plus token counts. GGUF
+model execution itself stays in C++.
 
-- `cpp/` contains a minimal CMake target for native probing
-- `tests/smoke.sh` builds and runs the probe
+Build outputs:
+
+- `gguf_core_cpp_probe`: build probe
+- `gguf_core_cpp_worker`: native GGUF model worker
 
 This feature track is intentionally separate so native backend work can proceed
 without destabilizing the current production path.

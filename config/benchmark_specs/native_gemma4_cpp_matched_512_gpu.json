@@ -40,57 +40,11 @@
   ],
   "runners": [
     {
-      "name": "hf-native-unoptimized",
-      "role": "baseline",
-      "baseline_kind": "unoptimized",
-      "comparison_label": "Direct Transformers generate with matched HF loading",
-      "type": "hf_native",
-      "allow_failure": true,
-      "model": "$models.hf_model",
-      "device": "cuda",
-      "hf_quantization": "none",
-      "hf_device_map": "auto",
-      "hf_gpu_memory_margin_mib": 1024
-    },
-    {
-      "name": "engine-python-policy",
-      "role": "baseline",
-      "baseline_kind": "same_hyperparams_provider",
-      "comparison_label": "Engine HF path with Python KV policy",
-      "type": "engine",
-      "allow_failure": true,
-      "model": "$models.hf_model",
-      "backend": "hf",
-      "config": {
-        "backend": "hf",
-        "device": "cuda",
-        "require_gpu": true,
-        "hf_quantization": "none",
-        "hf_device_map": "auto",
-        "hf_gpu_memory_margin_mib": 1024,
-        "native_core_enabled": false,
-        "native_core_required": false,
-        "flash_attention": false,
-        "kv_compaction_enabled": true,
-        "kv_min_context_len": 128,
-        "kv_compaction_interval": 4,
-        "kv_compaction_threshold": 0.2,
-        "kv_max_dead_ratio": 0.3,
-        "kv_recent_window": 16,
-        "kv_prefix_protect": 8,
-        "layer_skip_enabled": false
-      }
-    },
-    {
       "name": "engine-native-cpp",
       "role": "engine",
       "type": "engine",
       "model": "$models.hf_model",
       "backend": "hf",
-      "compare_to": [
-        "hf-native-unoptimized",
-        "engine-python-policy"
-      ],
       "config": {
         "backend": "hf",
         "device": "cuda",

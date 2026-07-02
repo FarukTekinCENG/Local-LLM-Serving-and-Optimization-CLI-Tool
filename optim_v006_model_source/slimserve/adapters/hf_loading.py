@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import gc
+import hashlib
 import importlib.util
+import os
 from pathlib import Path
 from typing import Any, Dict
+
+
+_DEFAULT_CPU_OFFLOAD_MIB = 8192
 
 
 def has_accelerate() -> bool:
@@ -15,11 +21,46 @@ def _cuda_memory_cap_mib(torch_module: Any, configured_mib: int, margin_mib: int
     if not torch_module.cuda.is_available():
         return 0
     try:
+        torch_module.cuda.empty_cache()
+    except Exception:
+        pass
+    try:
         free_bytes, _total_bytes = torch_module.cuda.mem_get_info()
     except Exception:
         return 0
     free_mib = int(free_bytes // (1024 * 1024))
     return max(512, free_mib - max(0, margin_mib))
+
+
+def _default_cpu_memory_cap_mib(
+    margin_mib: int = 1024,
+    max_cap_mib: int = _DEFAULT_CPU_OFFLOAD_MIB,
+) -> int:
+    mem_available_mib = 0
+    try:
+        with Path("/proc/meminfo").open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    mem_available_mib = int(line.split()[1]) // 1024
+                    break
+    except Exception:
+        mem_available_mib = 0
+    if mem_available_mib <= 0:
+        try:
+            pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            mem_available_mib = pages * page_size // (1024 * 1024)
+        except Exception:
+            mem_available_mib = 0
+    if mem_available_mib <= 0:
+        return 0
+    usable_mib = max(512, mem_available_mib - max(0, int(margin_mib)))
+    return min(usable_mib, max(512, int(max_cap_mib)))
+
+
+def _default_offload_folder(model_ref: str = "") -> str:
+    digest = hashlib.sha1(model_ref.encode("utf-8")).hexdigest()[:12] if model_ref else "default"
+    return str(Path.cwd() / ".cache" / "model-engine-hf-offload" / digest)
 
 
 def _max_memory(
@@ -41,8 +82,11 @@ def _max_memory(
     )
     if gpu_cap_mib > 0:
         memory[0] = f"{gpu_cap_mib}MiB"
-    if int(hf_cpu_memory_mib) > 0:
-        memory["cpu"] = f"{int(hf_cpu_memory_mib)}MiB"
+    cpu_cap_mib = int(hf_cpu_memory_mib)
+    if cpu_cap_mib <= 0 and gpu_cap_mib > 0:
+        cpu_cap_mib = _default_cpu_memory_cap_mib()
+    if cpu_cap_mib > 0:
+        memory["cpu"] = f"{cpu_cap_mib}MiB"
     return memory
 
 
@@ -57,8 +101,9 @@ def build_hf_model_kwargs(
     hf_cpu_memory_mib: int = 0,
     hf_gpu_memory_margin_mib: int = 768,
     hf_offload_folder: str = "",
+    model_ref: str = "",
 ) -> tuple[Dict[str, Any], bool]:
-    model_kwargs: Dict[str, Any] = {"torch_dtype": dtype}
+    model_kwargs: Dict[str, Any] = {"dtype": dtype}
     quantization = quantization or "none"
     hf_device_map = hf_device_map or "auto"
     if hf_device_map not in {"auto", "gpu"}:
@@ -106,13 +151,98 @@ def build_hf_model_kwargs(
             )
             if max_memory:
                 model_kwargs["max_memory"] = max_memory
-            if hf_offload_folder:
-                offload_path = Path(hf_offload_folder).expanduser()
-                offload_path.mkdir(parents=True, exist_ok=True)
-                model_kwargs["offload_folder"] = str(offload_path)
-                model_kwargs["offload_state_dict"] = True
+            offload_path = Path(hf_offload_folder or _default_offload_folder(model_ref)).expanduser()
+            offload_path.mkdir(parents=True, exist_ok=True)
+            model_kwargs["offload_folder"] = str(offload_path)
+            model_kwargs["offload_state_dict"] = True
 
     return model_kwargs, use_device_map
+
+
+def hf_meta_parameter_counts(model: Any) -> tuple[int, int]:
+    meta_count = 0
+    total_count = 0
+    try:
+        for parameter in model.parameters():
+            total_count += 1
+            if bool(getattr(parameter, "is_meta", False)):
+                meta_count += 1
+    except Exception:
+        return 0, 0
+    return meta_count, total_count
+
+
+def _clear_cuda_cache_if_available() -> None:
+    gc.collect()
+    try:
+        import torch
+    except Exception:
+        return
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _is_usable_meta_offload_model(model: Any, meta_count: int, total_count: int) -> bool:
+    if meta_count == 0:
+        return True
+    if total_count <= 0 or meta_count >= total_count:
+        return False
+    device_map = getattr(model, "hf_device_map", None)
+    return isinstance(device_map, dict) and "disk" in {str(device) for device in device_map.values()}
+
+
+def _auto_disk_fallback_kwargs(model_kwargs: Dict[str, Any], model_ref: str) -> Dict[str, Any]:
+    fallback = dict(model_kwargs)
+    fallback["device_map"] = "auto"
+    fallback["low_cpu_mem_usage"] = True
+    fallback["offload_buffers"] = True
+    fallback["offload_state_dict"] = True
+    max_memory = dict(fallback.get("max_memory") or {})
+    cpu_cap_mib = _default_cpu_memory_cap_mib()
+    if cpu_cap_mib > 0:
+        max_memory["cpu"] = f"{cpu_cap_mib}MiB"
+    offload_path = Path(str(fallback.get("offload_folder") or _default_offload_folder(model_ref))).expanduser()
+    offload_path.mkdir(parents=True, exist_ok=True)
+    fallback["offload_folder"] = str(offload_path)
+    fallback["max_memory"] = max_memory
+    return fallback
+
+
+def load_hf_causal_lm_with_fallback(
+    model_cls: Any,
+    model_ref: str,
+    model_kwargs: Dict[str, Any],
+    *,
+    trust_remote_code: bool = True,
+) -> tuple[Any, bool]:
+    kwargs = dict(model_kwargs)
+    if trust_remote_code:
+        kwargs.setdefault("trust_remote_code", True)
+    model = model_cls.from_pretrained(model_ref, **kwargs)
+    meta_count, total_count = hf_meta_parameter_counts(model)
+    if _is_usable_meta_offload_model(model, meta_count, total_count):
+        return model, False
+
+    if kwargs.get("device_map") != "auto":
+        raise RuntimeError(
+            "HF model loaded with unmaterialized meta parameters "
+            f"({meta_count}/{total_count}); device_map={kwargs.get('device_map')!r}"
+        )
+
+    del model
+    _clear_cuda_cache_if_available()
+    fallback_kwargs = _auto_disk_fallback_kwargs(kwargs, model_ref)
+    model = model_cls.from_pretrained(model_ref, **fallback_kwargs)
+    fallback_meta_count, fallback_total_count = hf_meta_parameter_counts(model)
+    if not _is_usable_meta_offload_model(model, fallback_meta_count, fallback_total_count):
+        raise RuntimeError(
+            "HF model stayed fully on meta tensors after disk-offload fallback "
+            f"({fallback_meta_count}/{fallback_total_count}); original_meta={meta_count}/{total_count}"
+        )
+    return model, True
 
 
 def select_hf_input_device(model: Any, fallback_device: str):

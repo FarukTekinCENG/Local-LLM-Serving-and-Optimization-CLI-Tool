@@ -958,6 +958,7 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
     scenario_results = []
     sample_rows = []
     scenario_index = {scenario["name"]: scenario for scenario in spec["scenarios"]}
+    runner_cooldown_sec = float(spec.get("runner_cooldown_sec", 0.0))
     for scenario in spec["scenarios"]:
         previous_runner: Optional[Dict[str, Any]] = None
         for runner in _group_runners_for_fair_gpu_runs(spec["runners"]):
@@ -992,6 +993,9 @@ def run_spec(spec_path: Path, output_root: Path) -> Dict[str, Any]:
             scenario_results.append(result)
             sample_rows.extend(result["samples"])
             previous_runner = runner
+            if runner_cooldown_sec > 0:
+                _clear_torch_cuda_cache()
+                time.sleep(runner_cooldown_sec)
 
     summary_rows = []
     grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}

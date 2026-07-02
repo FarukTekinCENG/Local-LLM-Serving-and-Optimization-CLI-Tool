@@ -760,6 +760,12 @@ def command_config(args) -> int:
 
 
 def command_serve(args) -> int:
+    if is_cpp_gguf_engine_mode(getattr(args, "gguf_engine_mode", OPTIM_GGUF_CORE_PYTHON)):
+        raise RuntimeError(
+            "serve currently exposes an OpenAI-compatible endpoint through llama-server. "
+            "Use generate or benchmark-matrix with --gguf-engine-mode optim_gguf_core_cpp "
+            "to run GGUF inference in the native C++ worker."
+        )
     if args.runtime_profile is None:
         args.runtime_profile = default_runtime_profile_for(args.model)
     _ensure_gguf_cpp_backend_available(

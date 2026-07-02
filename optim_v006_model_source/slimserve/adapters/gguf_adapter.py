@@ -226,8 +226,8 @@ class GGUFAdapter(BaseAdapter):
             "model_path": self._gguf_path,
             "n_ctx": self.config.context_window,
             "n_gpu_layers": self.config.n_gpu_layers,   # -1 = all on GPU
-            "n_batch": min(512, self.config.context_window),
-            "n_ubatch": min(512, self.config.context_window),
+            "n_batch": min(max(1, self.config.server_batch_size), self.config.context_window),
+            "n_ubatch": min(max(1, self.config.server_ubatch_size), self.config.context_window),
             "n_threads": n_threads,
             "n_threads_batch": n_threads,
             "use_mmap": True,

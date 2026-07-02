@@ -1,5 +1,6 @@
 .pip-cache/
 .tmp/
+.cache/model-engine-hf-offload/
 venv/
 __pycache__/
 *.pyc

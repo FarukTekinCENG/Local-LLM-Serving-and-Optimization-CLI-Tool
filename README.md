@@ -10,10 +10,16 @@ The product path is not one hard-coded optimization. CLI presets combine:
 - GGUF/llama-server runtime features: flash attention, KV quantization, continuous batching, unified KV
 - HF path features: KV compaction, layer-skip controls, optional native C++ bridge
 
+GGUF execution is now split into two named engine modes:
+
+- `optim_gguf_core_python`: current production path, Python-managed CUDA `llama-server`
+- `optim_gguf_core_cpp`: native C++ worker path using the `llama.cpp` C API
+
 Important scope: on the GGUF/`llama_server` live path, the real measured gains
-come mostly from llama.cpp runtime features. The native C++ core is now
-buildable and wired as an optional HuggingFace bridge; it still cannot directly
-control llama.cpp/GGUF KV tensors without a deeper llama.cpp backend patch.
+come mostly from llama.cpp runtime features. The native C++ core is buildable
+for HuggingFace policy work, and GGUF native mode now runs model load,
+tokenization, decode, sampling and detokenization in `gguf_core_cpp_worker`
+instead of routing through Python `llama-cpp-python` or `llama-server`.
 
 ## CLI
 
@@ -22,6 +28,9 @@ python3 -m model_engine inspect
 python3 -m model_engine native-smoke
 python3 -m model_engine generate --model meta-llama/Llama-3.2-1B --prompt "..." --preset balanced
 python3 -m model_engine serve --model gemma-4-e4b-text-only
+python3 -m model_engine serve --model gemma-4-e4b-text-only --gguf-engine-mode optim_gguf_core_python
+python3 -m model_engine generate --model /path/to/model.gguf --backend llama_server --gguf-engine-mode optim_gguf_core_cpp --prompt "..."
+python3 -m model_engine serve --model gemma-4-e4b-text-only --preset throughput --mode throughput --runtime-profile llama-throughput-q4-p6 --parallel 6
 ```
 
 ## Documentation
@@ -51,6 +60,17 @@ Use the engine-value matrix for serious comparisons:
 ```bash
 python3 -m model_engine benchmark-matrix \
   --spec config/benchmark_specs/lmstudio_gemma4_engine_value.json
+```
+
+For the direct Python GGUF vs C++ GGUF engine comparison with the same
+parameters:
+
+```bash
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/gguf_python_vs_cpp_same_params_smoke.json
+
+python3 -m model_engine benchmark-matrix \
+  --spec config/benchmark_specs/gguf_python_vs_cpp_same_params.json
 ```
 
 That report separates four questions:
