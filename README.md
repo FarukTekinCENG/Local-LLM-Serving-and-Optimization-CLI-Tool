@@ -219,6 +219,11 @@ python3 -m model_engine serve \
 
 Balanced p4 throughput with q8 KV:
 
+Important practical note: `python3 -m model_engine serve --model gemma-4-e4b-text-only`
+defaults to the catalog capacity profile (`llama-capacity-5x`, `81920`
+context). If you want the benchmark-like tok/s numbers in normal use, pass an
+explicit throughput profile like the commands below.
+
 ```bash
 python3 -m model_engine serve \
   --model gemma-4-e4b-text-only \

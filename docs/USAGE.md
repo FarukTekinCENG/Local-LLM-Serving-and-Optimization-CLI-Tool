@@ -149,6 +149,56 @@ python3 -m model_engine install --model gemma-4-e4b-text-only
 python3 -m model_engine config --model gemma-4-e4b-text-only
 ```
 
+Important practical note: `python3 -m model_engine serve --model gemma-4-e4b-text-only`
+does not start the benchmark throughput profile. The catalog default for this
+model is `llama-capacity-5x` with `context_length=81920`, which is useful for
+long-context capacity work but will usually reduce normal tok/s.
+
+Use one of these explicit serve recipes when you want day-to-day usage to stay
+close to the measured benchmark profiles:
+
+Highest aggregate tok/s from the current Gemma 4 GGUF benchmark path:
+
+```bash
+python3 -m model_engine serve \
+  --model gemma-4-e4b-text-only \
+  --preset throughput \
+  --mode throughput \
+  --runtime-profile llama-throughput-q4-p6 \
+  --context-length 24576 \
+  --parallel 6
+```
+
+Practical default for regular agent/chat usage with better prompt-cache reuse:
+
+```bash
+python3 -m model_engine serve \
+  --model gemma-4-e4b-text-only \
+  --preset throughput \
+  --mode throughput \
+  --runtime-profile llama-throughput-q8 \
+  --context-length 16384 \
+  --parallel 4
+```
+
+Choose the long-context profile only when you actually need large context:
+
+```bash
+python3 -m model_engine serve \
+  --model gemma-4-e4b-text-only \
+  --preset capacity \
+  --mode capacity \
+  --runtime-profile llama-capacity-5x \
+  --context-length 81920 \
+  --parallel 1
+```
+
+The throughput recipes above keep the same practical runtime stack used by the
+GGUF engine-value benchmark path: flash attention on, batch size `2048`,
+ubatch size `512`, `--fit-target 384`, context shift on, prompt cache on,
+unified KV on and idle-slot cache reuse on. The main scenario-dependent knobs
+are KV quantization, slot count, context length and cache reuse.
+
 Start the OpenAI-compatible endpoint:
 
 ```bash

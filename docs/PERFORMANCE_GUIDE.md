@@ -64,6 +64,12 @@ cmake --build optim_v004_hf_bridge/build --config Release -j
 
 ## 3. GGUF Throughput Recipes
 
+Important operational note: if you want the same class of tok/s seen in the
+project benchmarks during normal use, do not rely on the catalog default serve
+command by itself. For `gemma-4-e4b-text-only`, the default model metadata
+selects `llama-capacity-5x` with `81920` context, which is a capacity-first
+profile rather than the faster day-to-day throughput profiles.
+
 Native C++ GGUF single request:
 
 ```bash
@@ -109,6 +115,12 @@ python3 -m model_engine serve \
   --parallel 6
 ```
 
+This is the practical "match the best benchmarked throughput" recipe for
+normal serving. It maps to the same runtime-profile family used by the current
+engine-value matrix: q4 KV, six slots, `24576` context, flash attention on,
+batch `2048`, ubatch `512`, fit target `384` MiB, context shift on, prompt
+cache on, unified KV on, idle-slot cache reuse on, and `cache_reuse=0`.
+
 Balanced p4 throughput with q8 KV:
 
 ```bash
@@ -120,6 +132,11 @@ python3 -m model_engine serve \
   --context-length 16384 \
   --parallel 4
 ```
+
+Use this as the default recommendation for daily interactive/agentic usage when
+you still want strong tok/s but also want prompt reuse enabled. Relative to the
+q4/p6 profile it trades some peak aggregate throughput for a more forgiving
+`16384` context and `cache_reuse=256`.
 
 Recommended benchmark before claiming a multiplier:
 
