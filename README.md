@@ -261,3 +261,102 @@ and capacity win, but not a native C++ KV-control win. In `run016`,
 
 Treat these as local machine results, not portable guarantees. Re-run the
 engine-value matrix on the target machine before claiming a multiplier.
+
+## Quickstart
+
+### Requirements
+
+- Linux x86_64
+- Python 3.11+
+- [uv](https://docs.astral.sh/uv/)
+- Compatible NVIDIA CUDA environment for GPU acceleration
+- Compatible llama-server binary
+- GGUF model file
+
+### Installation
+
+```fish
+git clone https://github.com/FarukTekinCENG/model-engine.git
+cd model-engine
+uv sync
+```
+
+### Runtime configuration
+
+| Environment variable | Description |
+|---|---|
+| MODEL_ENGINE_LLAMA_SERVER | llama-server binary path |
+| LLAMA_SERVER_PATH | Alternative binary path |
+| LLAMA_SERVER | Alternative binary path |
+| MODEL_ENGINE_LLAMA_DIR | llama.cpp directory |
+| MODEL_ENGINE_CUDA_VENDOR | CUDA vendor library directory |
+| LLAMA_CUDA_VENDOR | Alternative CUDA vendor path |
+
+Example using an existing LM Studio backend:
+
+```fish
+set -gx MODEL_ENGINE_LLAMA_SERVER $HOME/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.73.0/llama-server
+set -gx MODEL_ENGINE_CUDA_VENDOR $HOME/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.73.0/vendor/linux-llama-cuda12-vendor-v1
+```
+
+### Start the server
+
+```fish
+uv run python -m model_engine serve ' \
+
+--model
+gemma-4-e4b-text-only
+'
+    --preset capacity ' \
+
+--mode
+capacity
+'
+    --runtime-profile llama-capacity-5x ' \
+
+--context-length
+16384
+'
+    --parallel 1
+```
+
+Default API endpoint: `http://127.0.0.1:18082/v1/`
+
+### First API request
+
+```fish
+curl -sS http://127.0.0.1:18082/v1/chat/completions ' \
+
+-H
+Content-Type: application/json
+'
+    -d '{"model":"gemma-4-e4b-text-only","messages":[{"role":"user","content":"Hello!"}],"max_tokens":2048}'
+```
+
+List available models:
+
+```fish
+curl -sS http://127.0.0.1:18082/v1/models | jq .
+```
+
+### Background execution
+
+```fish
+mkdir -p ~/.cache/model-engine
+nohup uv run python -m model_engine serve --model gemma-4-e4b-text-only --preset capacity --mode capacity --runtime-profile llama-capacity-5x --context-length 16384 --parallel 1 > ~/.cache/model-engine/serve.log 2>&1 &
+disown
+tail -f ~/.cache/model-engine/serve.log
+```
+
+### Troubleshooting
+
+| Problem | Solution |
+|---|---|
+| CUDA llama-server not found | Configure MODEL_ENGINE_LLAMA_SERVER |
+| cudaMalloc failed | Reduce context length |
+| Empty reply from server | Inspect serve.log |
+| Empty content with finish_reason length | Increase max_tokens or disable thinking |
+
+### Runtime discovery helper
+
+`patch_llama_server.py` provides a migration utility for replacing hardcoded llama.cpp paths with environment-based discovery. Use `python3 patch_llama_server.py --help` for options.

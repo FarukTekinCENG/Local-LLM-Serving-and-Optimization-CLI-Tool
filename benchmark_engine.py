@@ -21,9 +21,45 @@ Parametreler (SlimServe v002 runtime profile + v007 flash/kv-quant):
 
 import subprocess, time, json, os, sys, re, signal, datetime, statistics, urllib.request
 
+# --- llama-server / vendor otomatik keşif (patch_llama_server.py) ---
+import os as _os
+import shutil as _shutil
+from pathlib import Path as _Path
+
+
+def _resolve_llama_server():
+    """llama-server binary yolu: env -> PATH -> fallback."""
+    for _var in ("MODEL_ENGINE_LLAMA_SERVER", "LLAMA_SERVER_PATH", "LLAMA_SERVER"):
+        _val = _os.environ.get(_var)
+        if _val and _os.path.isfile(_val) and _os.access(_val, _os.X_OK):
+            return _Path(_val)
+    _found = _shutil.which("llama-server")
+    if _found:
+        return _Path(_found)
+    return _Path.home() / ".lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server"
+
+
+def _resolve_llama_dir():
+    """llama.cpp dizini: env -> llama-server parent."""
+    _val = _os.environ.get("MODEL_ENGINE_LLAMA_DIR")
+    if _val:
+        return _Path(_val)
+    return _resolve_llama_server().parent
+
+
+def _resolve_llama_vendor():
+    """CUDA vendor dizini: env -> fallback."""
+    for _var in ("MODEL_ENGINE_CUDA_VENDOR", "LLAMA_CUDA_VENDOR"):
+        _val = _os.environ.get(_var)
+        if _val:
+            return _Path(_val)
+    return _Path.home() / ".lmstudio/extensions/backends/vendor/linux-llama-cuda12-vendor-v1"
+# --- /otomatik keşif ---
+
+
 # ── Yollar ───────────────────────────────────────────────────────────────────
-LLAMA_DIR   = "/home/terminal/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1"
-CUDA_VENDOR = "/home/terminal/.lmstudio/extensions/backends/vendor/linux-llama-cuda12-vendor-v1"
+LLAMA_DIR   = str(_resolve_llama_dir())
+CUDA_VENDOR = str(_resolve_llama_vendor())
 LLAMA_BIN   = f"{LLAMA_DIR}/llama-server"
 MODEL_PATH  = os.path.expanduser("~/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf")
 REPORT_DIR  = "/home/terminal/Documents/projects/git-repo/model-engine/optim_v009_kv_offload/reports"

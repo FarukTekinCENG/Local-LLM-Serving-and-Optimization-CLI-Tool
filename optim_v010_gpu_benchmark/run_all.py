@@ -12,12 +12,48 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
+# --- llama-server / vendor otomatik keşif (patch_llama_server.py) ---
+import os as _os
+import shutil as _shutil
+from pathlib import Path as _Path
+
+
+def _resolve_llama_server():
+    """llama-server binary yolu: env -> PATH -> fallback."""
+    for _var in ("MODEL_ENGINE_LLAMA_SERVER", "LLAMA_SERVER_PATH", "LLAMA_SERVER"):
+        _val = _os.environ.get(_var)
+        if _val and _os.path.isfile(_val) and _os.access(_val, _os.X_OK):
+            return _Path(_val)
+    _found = _shutil.which("llama-server")
+    if _found:
+        return _Path(_found)
+    return _Path.home() / ".lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server"
+
+
+def _resolve_llama_dir():
+    """llama.cpp dizini: env -> llama-server parent."""
+    _val = _os.environ.get("MODEL_ENGINE_LLAMA_DIR")
+    if _val:
+        return _Path(_val)
+    return _resolve_llama_server().parent
+
+
+def _resolve_llama_vendor():
+    """CUDA vendor dizini: env -> fallback."""
+    for _var in ("MODEL_ENGINE_CUDA_VENDOR", "LLAMA_CUDA_VENDOR"):
+        _val = _os.environ.get(_var)
+        if _val:
+            return _Path(_val)
+    return _Path.home() / ".lmstudio/extensions/backends/vendor/linux-llama-cuda12-vendor-v1"
+# --- /otomatik keşif ---
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT_DIR = Path(__file__).resolve().parent / "reports"
 MODEL = Path.home() / ".lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf"
-SERVER = Path.home() / ".lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server"
-VENDOR = Path.home() / ".lmstudio/extensions/backends/vendor/linux-llama-cuda12-vendor-v1"
+SERVER = _resolve_llama_server()
+VENDOR = _resolve_llama_vendor()
 MODEL_SOURCE = ROOT / "optim_v006_model_source"
 if str(MODEL_SOURCE) not in sys.path:
     sys.path.insert(0, str(MODEL_SOURCE))

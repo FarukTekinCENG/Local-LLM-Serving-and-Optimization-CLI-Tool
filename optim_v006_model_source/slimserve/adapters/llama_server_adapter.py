@@ -22,6 +22,42 @@ from typing import Any, Dict, Generator, List, Optional
 from .base import BaseAdapter, GenerateResult
 from .gguf_adapter import resolve_gguf_path
 
+# --- llama-server / vendor otomatik keşif (patch_llama_server.py) ---
+import os as _os
+import shutil as _shutil
+from pathlib import Path as _Path
+
+
+def _resolve_llama_server():
+    """llama-server binary yolu: env -> PATH -> fallback."""
+    for _var in ("MODEL_ENGINE_LLAMA_SERVER", "LLAMA_SERVER_PATH", "LLAMA_SERVER"):
+        _val = _os.environ.get(_var)
+        if _val and _os.path.isfile(_val) and _os.access(_val, _os.X_OK):
+            return _Path(_val)
+    _found = _shutil.which("llama-server")
+    if _found:
+        return _Path(_found)
+    return _Path.home() / ".lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server"
+
+
+def _resolve_llama_dir():
+    """llama.cpp dizini: env -> llama-server parent."""
+    _val = _os.environ.get("MODEL_ENGINE_LLAMA_DIR")
+    if _val:
+        return _Path(_val)
+    return _resolve_llama_server().parent
+
+
+def _resolve_llama_vendor():
+    """CUDA vendor dizini: env -> fallback."""
+    for _var in ("MODEL_ENGINE_CUDA_VENDOR", "LLAMA_CUDA_VENDOR"):
+        _val = _os.environ.get(_var)
+        if _val:
+            return _Path(_val)
+    return _Path.home() / ".lmstudio/extensions/backends/vendor/linux-llama-cuda12-vendor-v1"
+# --- /otomatik keşif ---
+
+
 logger = logging.getLogger("slimserve.llama_server_adapter")
 
 
@@ -225,12 +261,12 @@ class LlamaServerAdapter(BaseAdapter):
     def _server_path(self) -> Path:
         if self.config.llama_server_path:
             return Path(self.config.llama_server_path).expanduser()
-        return Path.home() / ".lmstudio/extensions/backends/llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.23.1/llama-server"
+        return _resolve_llama_server()
 
     def _vendor_path(self) -> Path:
         if self.config.cuda_vendor_path:
             return Path(self.config.cuda_vendor_path).expanduser()
-        return Path.home() / ".lmstudio/extensions/backends/vendor/linux-llama-cuda12-vendor-v1"
+        return _resolve_llama_vendor()
 
     def _require_gpu_runtime(self) -> None:
         if not getattr(self.config, "require_gpu", True):

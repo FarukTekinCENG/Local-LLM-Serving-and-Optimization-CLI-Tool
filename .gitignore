@@ -9,3 +9,6 @@ context*.txt
 history.txt
 prompt.txt
 tests/run*/
+
+# patch_llama_server.py backups
+*.bak.*
